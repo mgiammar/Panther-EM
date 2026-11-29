@@ -10,6 +10,7 @@ from torch_grid_utils.fftfreq_grid import fftfreq_grid
 from panther_em.filters.curves import (
     amplitude_spectrum_1d,
     curve_to_grid,
+    edge_taper_window,
     frequency_axis,
     whitening_curve,
 )
@@ -36,6 +37,40 @@ def test_amplitude_spectrum_matches_torch_fourier_filter():
         amplitude_spectrum_1d(torch.fft.rfft2(x))
     with pytest.raises(ValueError):
         amplitude_spectrum_1d(torch.zeros(2, 8, 8))
+
+
+def test_edge_taper_window():
+    w = edge_taper_window((40, 64), 0.1)
+    assert w.shape == (40, 64) and w.dtype == torch.float32
+    assert w[20, 32] == 1.0  # the interior is untouched
+    assert w[0, 32] < 0.05 and w[20, 0] < 0.05 and w[-1, -1] < 0.01
+    torch.testing.assert_close(w, w.flip(0))
+    torch.testing.assert_close(w, w.flip(1))
+    torch.testing.assert_close(edge_taper_window((8, 6), 0.0), torch.ones(8, 6))
+    assert bool((edge_taper_window((9, 9), 0.5) > 0).all())
+    for bad in (-0.1, 0.6):
+        with pytest.raises(ValueError):
+            edge_taper_window((8, 8), bad)
+
+
+def test_edge_taper_keeps_the_boundary_step_out_of_the_spectrum():
+    """A gradient makes a step between opposite edges, whose streak inflates the low
+    bins of the untapered spectrum; tapered, they return to the noise level, and a
+    stationary image keeps its level."""
+    noise = _image(128, 128, seed=2)
+    ramp = 5.0 * torch.linspace(-1, 1, 128)[:, None] * torch.ones(1, 128)
+    _, white = amplitude_spectrum_1d(noise)
+    _, plain = amplitude_spectrum_1d(noise + ramp)
+    _, tapered = amplitude_spectrum_1d(noise + ramp, edge_taper=0.1)
+    _, tapered_white = amplitude_spectrum_1d(noise, edge_taper=0.1)
+    band = slice(12, 40)
+    assert (plain / white)[band].mean().item() > 1.5
+    assert (tapered / white)[band].mean().item() == pytest.approx(1.0, abs=0.05)
+    assert (tapered_white / white)[10:60].mean().item() == pytest.approx(1.0, abs=0.02)
+    _, same = amplitude_spectrum_1d(noise, edge_taper=0.0)
+    torch.testing.assert_close(same, white)  # no taper: unchanged
+    with pytest.raises(ValueError):
+        amplitude_spectrum_1d(noise, edge_taper=0.7)
 
 
 def test_whitening_curve_normalisation_and_fill():

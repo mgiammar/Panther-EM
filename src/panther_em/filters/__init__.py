@@ -13,6 +13,7 @@ from panther_em.filters.ctf import ctf_planes
 from panther_em.filters.curves import (
     amplitude_spectrum_1d,
     curve_to_grid,
+    edge_taper_window,
     frequency_axis,
     whitening_curve,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "amplitude_spectrum_1d",
     "ctf_planes",
     "curve_to_grid",
+    "edge_taper_window",
     "frequency_axis",
     "whitening_curve",
 ]

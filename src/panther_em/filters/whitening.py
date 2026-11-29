@@ -14,6 +14,9 @@ A search applies the whitening in three places, and all three must agree:
 
 ``W_avg`` is the whitening curve of the RMS amplitude spectrum over the micrographs,
 ``W_i`` the curve of micrograph ``i`` alone and ``C_i = W_i / W_avg`` its correction.
+The spectra can be measured with the micrograph's edges tapered (``edge_taper``), which
+keeps the step between opposite edges out of the lowest bins; the taper is recorded so
+:meth:`WhiteningFilter.check_image` measures a micrograph the same way.
 The band (a low-pass) belongs to the filter as well so the decomposition and the level
 map use the same one. Two guards check the links that cannot be removed: the
 decomposition must have been built under :meth:`template_filter`
@@ -78,6 +81,11 @@ class WhiteningFilter:
         ``cutoff`` and ``falloff`` in cycles per pixel.
     max_freq : float
         Frequency above which the whitening curves are 1. Defaults to 0.5.
+    edge_taper : float
+        Edge roll-off the spectra were measured with (fraction of each axis; see
+        :func:`~panther_em.filters.curves.amplitude_spectrum_1d`). Defaults to 0, the
+        value for files written before the taper existed;
+        :meth:`WhiteningFilter.from_images` tapers by 0.05 unless told otherwise.
     """
 
     frequencies: torch.Tensor
@@ -86,6 +94,7 @@ class WhiteningFilter:
     band_cutoff: float
     band_falloff: float
     max_freq: float = 0.5
+    edge_taper: float = 0.0
 
     def __post_init__(self) -> None:
         """Validate (never coerce)."""
@@ -118,6 +127,9 @@ class WhiteningFilter:
         if not self.max_freq > 0.0:
             raise ValueError("max_freq must be positive")
 
+        if not 0.0 <= self.edge_taper <= 0.5:
+            raise ValueError("edge_taper must lie in [0, 0.5]")
+
     @classmethod
     def from_images(
         cls,
@@ -126,6 +138,7 @@ class WhiteningFilter:
         band_cutoff: float,
         band_falloff: float = 0.0,
         max_freq: float = 0.5,
+        edge_taper: float = 0.05,
     ) -> WhiteningFilter:
         """Spectra of named micrographs, consumed one at a time.
 
@@ -138,6 +151,9 @@ class WhiteningFilter:
             The template band.
         max_freq : float, optional
             Frequency above which the whitening curves are 1. Defaults to 0.5.
+        edge_taper : float, optional
+            Edge roll-off for the spectra (fraction of each axis, in ``[0, 0.5]``).
+            Defaults to 0.05; 0 measures the untapered micrographs.
 
         Returns
         -------
@@ -157,7 +173,9 @@ class WhiteningFilter:
 
             if n_bins is None:
                 n_bins = calculate_num_freq_bins(tuple(image.shape[-2:]))
-            freq, spectrum = amplitude_spectrum_1d(image, num_freq_bins=n_bins)
+            freq, spectrum = amplitude_spectrum_1d(
+                image, num_freq_bins=n_bins, edge_taper=edge_taper
+            )
 
             del image  # hold one micrograph at a time
 
@@ -177,6 +195,7 @@ class WhiteningFilter:
             float(band_cutoff),
             float(band_falloff),
             float(max_freq),
+            float(edge_taper),
         )
 
     # -- lookup ----------------------------------------------------------------
@@ -314,7 +333,9 @@ class WhiteningFilter:
     def check_image(self, name: str, image: torch.Tensor) -> None:
         """Raise unless ``image`` has the spectrum recorded for ``name``."""
         row = self.spectra[self.row(name)].to(torch.float64)
-        _, spectrum = amplitude_spectrum_1d(image, num_freq_bins=self.n_bins)
+        _, spectrum = amplitude_spectrum_1d(
+            image, num_freq_bins=self.n_bins, edge_taper=self.edge_taper
+        )
         distance = float(
             torch.linalg.vector_norm(spectrum.cpu().to(torch.float64) - row)
             / torch.linalg.vector_norm(row).clamp_min(1e-30)
@@ -378,6 +399,7 @@ class WhiteningFilter:
             f.attrs["band_cutoff"] = self.band_cutoff
             f.attrs["band_falloff"] = self.band_falloff
             f.attrs["max_freq"] = self.max_freq
+            f.attrs["edge_taper"] = self.edge_taper
 
     @classmethod
     def load(cls, path: str | Path) -> WhiteningFilter:
@@ -398,4 +420,5 @@ class WhiteningFilter:
                 float(f.attrs["band_cutoff"]),
                 float(f.attrs["band_falloff"]),
                 float(f.attrs["max_freq"]),
+                float(f.attrs.get("edge_taper", 0.0)),
             )

@@ -110,6 +110,10 @@ def test_config_validation(pipeline):
         WhiteningConfig(
             micrographs=["a/m.mrc", "b/m.mrc"], output="w.h5", band_cutoff=0.3
         )
+    with pytest.raises(ValidationError):  # the taper is a fraction of each half axis
+        WhiteningConfig(
+            micrographs=["m.mrc"], output="w.h5", band_cutoff=0.3, edge_taper=0.6
+        )
     with pytest.raises(ValidationError, match="tables, suggest"):
         CalibrateConfig(
             volume="v.mrc", decomposition="d.h5", whitening="w.h5", output_dir="."
