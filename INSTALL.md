@@ -6,7 +6,9 @@ has a pure-PyTorch reference. On a CUDA device the search uses the faster
 register-resident **fused kernel** instead (sources in
 `src/panther_em/search/correlation/kernels/csrc/`, loader in
 `.../correlation/kernels/fused_kernel_loader.py`), for ``n_psi`` in
-``{128, 256, 512}``; other ``n_psi`` reduce through the reference.
+``{128, 256, 512}``; other ``n_psi`` reduce through the reference. Entry emission
+(``emit_entries``, the correlation table) uses the same kernel's emitting variant,
+which also appends every correlation above a per-pixel floor to a device-side buffer.
 
 The kernel is **JIT-compiled lazily**, the first time a search on a CUDA device is
 planned, and cached in ``TORCH_EXTENSIONS_DIR`` afterwards. If it fails to compile,
@@ -32,7 +34,8 @@ pip install -e ".[fused-kernels]"
 
 ## Verify
 
-The first call triggers the build (about a minute); it is cached afterwards.
+The first call triggers the build (a few minutes: two translation units, compiled
+in parallel); it is cached afterwards.
 
 ```bash
 python -c "

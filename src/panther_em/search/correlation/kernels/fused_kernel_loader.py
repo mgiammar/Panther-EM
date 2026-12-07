@@ -4,8 +4,10 @@ The kernel (``csrc/lean_irfft_stats.cuh``, generated transforms in
 ``csrc/lean_fft_gen.cuh``) recovers every in-plane angle of a hypothesis batch's
 angular spectrum and reduces it to the per-pixel moment sums and the packed maximum,
 in the contraction's native ``(F, P, N)`` layout, for ``n_psi`` in ``{128, 256, 512}``.
-It is built with ``torch.utils.cpp_extension.load`` for the current device's
-architecture the first time it is needed.
+Its emitting variant (:func:`lean_irfft_emit_transposed`) also appends every
+correlation above a per-pixel floor to a device-side buffer. Both are built with
+``torch.utils.cpp_extension.load`` for the current device's architecture the first
+time either is needed.
 
 Notes
 -----
@@ -28,6 +30,8 @@ from panther_em.search.correlation.kernels.packed import (
 
 EXTENSION_NAME = "panther_em_lean_irfft_stats"
 _CSRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
+#: translation units of the extension (compiled in parallel)
+_SOURCES = ("lean_irfft_stats.cu", "lean_irfft_emit.cu")
 
 _warned_compile_failure = False
 _warned_runtime_failure = False
@@ -58,7 +62,7 @@ def _try_compile() -> Any:
 
         nvcc_flags = [
             "-O3",
-            "-std=c++17",
+            "-std=c++20",
             "-U__CUDA_NO_HALF_OPERATORS__",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
@@ -71,10 +75,10 @@ def _try_compile() -> Any:
 
         return load(
             name=EXTENSION_NAME,
-            sources=[os.path.join(_CSRC_DIR, "lean_irfft_stats.cu")],
+            sources=[os.path.join(_CSRC_DIR, name) for name in _SOURCES],
             extra_include_paths=[_CSRC_DIR],
             extra_cuda_cflags=nvcc_flags,
-            extra_cflags=["-O3", "-std=c++17"],
+            extra_cflags=["-O3", "-std=c++20"],
             verbose=bool(int(os.environ.get("PANTHER_EM_FUSED_KERNEL_VERBOSE", "0"))),
         )
     except Exception as exc:
@@ -187,6 +191,68 @@ def lean_irfft_stats_transposed(
         return s1, s2, argmax_packed
     vmax, amax = decode_argmax_packed(argmax_packed)
     return s1, s2, vmax, amax
+
+
+def lean_irfft_emit_transposed(
+    c: torch.Tensor,
+    n_psi: int,
+    *,
+    hyp_offset: int,
+    outs: list[torch.Tensor],
+    floor: torch.Tensor,
+    sink: torch.Tensor,
+    row_offset: int = 0,
+) -> bool:
+    """:func:`lean_irfft_stats_transposed` into ``outs`` that also emits entries.
+
+    Every correlation of the batch with value ``>= floor[p]`` is appended to the
+    device-side ``sink`` as one record: ``key = (row_offset + p) << 32 | (hyp_offset
+    + q) * n_psi + a`` (``a`` the irfft-order psi index, as in the packed maximum)
+    and its float32 value. No host synchronisation: the kernel can be captured in a
+    CUDA graph.
+
+    Parameters
+    ----------
+    c, n_psi, hyp_offset
+        As :func:`lean_irfft_stats_transposed`.
+    outs : list[torch.Tensor]
+        ``[corr_sum, corr_sum2, best_packed]`` running state (required); the kernel
+        adds the same moments and merges the same packed maximum as the plain one.
+    floor : torch.Tensor
+        ``(P,)`` float32 per-pixel floor (``+inf``: the pixel never emits).
+    sink : torch.Tensor
+        int64 ``(4,)`` device words ``[count, capacity, keys_ptr, values_ptr]``
+        (see :class:`~panther_em.search.correlation.reduction.EntrySink`). Each record
+        takes slot ``atomicAdd(count, 1)`` and is stored when the slot is below
+        ``capacity``; ``count > capacity`` afterwards means records were dropped.
+    row_offset : int, optional
+        Added to the pixel index of every key.
+
+    Returns
+    -------
+    bool
+        ``False`` when the extension is unavailable, the config is unsupported or the
+        kernel raised (a warning is issued once): the caller must fall back.
+    """
+    global _warned_runtime_failure
+
+    module = _try_compile()
+    if module is None or not lean_supported(n_psi, int(c.shape[0])):
+        return False
+    try:
+        module.lean_irfft_emit_transposed(
+            c, int(n_psi), int(hyp_offset), list(outs), floor, sink, int(row_offset)
+        )
+    except Exception as exc:
+        if not _warned_runtime_failure:
+            warnings.warn(
+                f"Lean emitting CUDA kernel raised at runtime for this call: {exc}",
+                UserWarning,
+                stacklevel=3,
+            )
+            _warned_runtime_failure = True
+        return False
+    return True
 
 
 def lean_debug_ifft(x: torch.Tensor) -> torch.Tensor | None:

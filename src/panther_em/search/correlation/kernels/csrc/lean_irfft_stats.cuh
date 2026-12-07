@@ -20,6 +20,12 @@
  *
  * Input layout is the GEMM's native (NumFreq, P, Q), as float2 (complex64) or __half2
  * (a complex32 / float16-pairs tensor). FFT arithmetic is fp32 either way.
+ *
+ * Emission (EMIT = true): every correlation >= a per-pixel floor known before the batch
+ * (the cut of a correlation table) is also appended to a device-side sink (EmitSink:
+ * an atomic record counter, the buffers' capacity and their pointers). A thread tests
+ * its own maximum against the floor first, so the common case costs one compare; the
+ * moments and the maximum are the EMIT = false kernel's, operation for operation.
  */
 #pragma once
 #include <cfloat>
@@ -38,6 +44,19 @@ __device__ __forceinline__ unsigned f2sortable(float f) {
 __device__ __forceinline__ unsigned long long pack(float v, unsigned idx) {
   return (static_cast<unsigned long long>(f2sortable(v)) << 32) | idx;
 }
+
+// Device-resident sink of emitted correlations, as four 64-bit words (an int64 tensor of
+// 4 on the host): the record counter, the buffers' capacity and the buffers themselves.
+// The kernel reads capacity and pointers at run time, so the host can grow the buffers
+// without re-capturing a CUDA graph; `count` keeps counting past `capacity`, which is
+// how an overflow is detected (records past capacity are dropped).
+struct EmitSink {
+  unsigned long long count;
+  unsigned long long capacity;
+  unsigned long long* keys;  // (row << 32) | ((hyp_offset + q) * NPSI + psi)
+  float* values;
+};
+static_assert(sizeof(EmitSink) == 32, "EmitSink must be four 64-bit words");
 
 __device__ __forceinline__ float2 cmul(float2 a, float2 b) {
   return make_float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
@@ -194,12 +213,13 @@ constexpr unsigned min_blocks_per_sm(unsigned fmax, unsigned r) {
   return 3;
 }
 
-template <unsigned FMAX, unsigned R, typename InT>
+template <unsigned FMAX, unsigned R, typename InT, bool EMIT>
 __global__ void __launch_bounds__(128, min_blocks_per_sm(FMAX, R))
 lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
                             float* __restrict__ s2, unsigned long long* __restrict__ argmax_packed,
                             unsigned F, unsigned P, unsigned Q, unsigned q_tiles,
-                            unsigned hyp_offset) {
+                            unsigned hyp_offset, const float* __restrict__ floor,
+                            EmitSink* __restrict__ sink, unsigned row_offset) {
   static_assert(R == 2 || R == 4 || R == 8, "R in {2,4,8}");
   constexpr unsigned T = R / 2;
   constexpr unsigned NPSI = 64 * R;
@@ -264,7 +284,34 @@ lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
   if (!active) best = -FLT_MAX;
   // Flat (hypothesis, psi) index, global across hypothesis batches via hyp_offset so the
   // packed (value, index) max can accumulate over a whole stage without a decode step.
-  unsigned flat = (hyp_offset + q) * NPSI + bidx;
+  const unsigned hyp_base = (hyp_offset + q) * NPSI;
+  unsigned flat = hyp_base + bidx;
+
+  // ---- 6b. emission: every sample >= the pixel's floor (rare; gated on the max) ----
+  if constexpr (EMIT) {
+    const float fl = floor[p];
+    if (active && best >= fl) {
+      unsigned n = 0;
+#pragma unroll
+      for (unsigned j = 0; j < 64; ++j) n += (wr[j] >= fl) + (wi[j] >= fl);
+      unsigned long long slot = atomicAdd(&sink->count, static_cast<unsigned long long>(n));
+      const unsigned long long cap = sink->capacity;
+      unsigned long long* __restrict__ keys = sink->keys;
+      float* __restrict__ values = sink->values;
+      const unsigned long long row = static_cast<unsigned long long>(row_offset + p) << 32;
+#pragma unroll
+      for (unsigned j = 0; j < 64; ++j) {
+        if (wr[j] >= fl) {
+          if (slot < cap) { keys[slot] = row | (hyp_base + R * j + h); values[slot] = wr[j]; }
+          ++slot;
+        }
+        if (wi[j] >= fl) {
+          if (slot < cap) { keys[slot] = row | (hyp_base + R * j + h + T); values[slot] = wi[j]; }
+          ++slot;
+        }
+      }
+    }
+  }
 
   // ---- 7. block reduction: warp shuffles, then one thread per block does 3 atomics ----
 #pragma unroll
@@ -295,34 +342,43 @@ lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
 // ---------------------------------------------------------------------------
 // Launch: runtime NumFreq F -> the smallest FMAX (multiple of 8) instantiation.
 // ---------------------------------------------------------------------------
-template <unsigned FMAX, unsigned R, typename InT>
+// Emission arguments of one launch (EMIT = true only; ignored otherwise).
+struct EmitArgs {
+  const float* floor = nullptr;  // (P,) per-pixel floor
+  EmitSink* sink = nullptr;
+  unsigned row_offset = 0;       // added to the pixel index of every record
+};
+
+template <unsigned FMAX, unsigned R, typename InT, bool EMIT>
 inline void launch_lean_transposed_fmax(const InT* c, float* s1, float* s2, unsigned long long* pk,
                                         unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
-                                        cudaStream_t stream) {
+                                        EmitArgs emit, cudaStream_t stream) {
   constexpr unsigned PAIRS = 128 / (R / 2);
   const unsigned q_tiles = (Q + PAIRS - 1) / PAIRS;
-  lean_irfft_stats_transposed<FMAX, R, InT><<<P * q_tiles, 128, 0, stream>>>(
-      c, s1, s2, pk, F, P, Q, q_tiles, hyp_offset);
+  lean_irfft_stats_transposed<FMAX, R, InT, EMIT><<<P * q_tiles, 128, 0, stream>>>(
+      c, s1, s2, pk, F, P, Q, q_tiles, hyp_offset, emit.floor, emit.sink, emit.row_offset);
 }
 
-template <unsigned FMAX, unsigned R, typename InT>
+template <unsigned FMAX, unsigned R, typename InT, bool EMIT>
 inline void launch_lean_by_fmax(const InT* c, float* s1, float* s2, unsigned long long* pk,
                                 unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
-                                cudaStream_t stream) {
+                                EmitArgs emit, cudaStream_t stream) {
   if constexpr (FMAX > 8) {
     if (F <= FMAX - 8)
-      return launch_lean_by_fmax<FMAX - 8, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+      return launch_lean_by_fmax<FMAX - 8, R, InT, EMIT>(c, s1, s2, pk, F, P, Q, hyp_offset,
+                                                         emit, stream);
   }
-  launch_lean_transposed_fmax<FMAX, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+  launch_lean_transposed_fmax<FMAX, R, InT, EMIT>(c, s1, s2, pk, F, P, Q, hyp_offset, emit,
+                                                  stream);
 }
 
 // F in [1, 32R + 1] (i.e. NumFreq <= n_psi/2 + 1).
-template <unsigned R, typename InT>
+template <unsigned R, typename InT, bool EMIT = false>
 inline void launch_lean_transposed(const InT* c, float* s1, float* s2, unsigned long long* pk,
                                    unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, EmitArgs emit = {}) {
   constexpr unsigned FTOP = ((32 * R + 1) + 7) / 8 * 8;  // ceil8(NPSI/2 + 1): 72 (R=2), 136 (R=4), 264 (R=8)
-  launch_lean_by_fmax<FTOP, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+  launch_lean_by_fmax<FTOP, R, InT, EMIT>(c, s1, s2, pk, F, P, Q, hyp_offset, emit, stream);
 }
 
 // ---------------------------------------------------------------------------
