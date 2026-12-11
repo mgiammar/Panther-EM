@@ -1,6 +1,7 @@
 """The package's layering: every module imports only from its own layer or below.
 
-Bottom to top: ``_hdf5`` -> ``_precision`` -> ``coordinates`` -> ``orientations`` ->
+Bottom to top: ``_hdf5`` -> ``_precision`` -> ``coordinates`` -> ``symmetry`` ->
+``orientations`` ->
 ``filters`` -> ``decomposition`` -> ``approximation`` -> ``search`` -> ``managers`` ->
 ``cli``.
 Imports under ``TYPE_CHECKING`` and inside functions count too.
@@ -19,6 +20,7 @@ LAYERS = (
     "_hdf5",
     "_precision",
     "coordinates",
+    "symmetry",
     "orientations",
     "filters",
     "decomposition",

@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from panther_em.orientations import ring_neighborhoods, unique_rows
+from panther_em.orientations import level_rows, ring_neighborhoods, unique_rows
 
 if TYPE_CHECKING:
     from panther_em.decomposition.result import DecompositionBase
+    from panther_em.symmetry import PointGroup
 
 
 @dataclass(frozen=True, eq=False)
@@ -412,6 +413,7 @@ class LocalHypotheses:
         seed_level: int,
         rings: int,
         template_ids: torch.Tensor | None,
+        symmetry: str | PointGroup | None = None,
     ) -> LocalHypotheses:
         """Neighborhoods of every base cell.
 
@@ -430,6 +432,12 @@ class LocalHypotheses:
             Neighbor rings on the stage's grid.
         template_ids : torch.Tensor, optional
             The stage's selected template rows (sorted; ``None`` = all).
+        symmetry : str or PointGroup, optional
+            The template's point group when its orientations are an asymmetric unit
+            (:func:`~panther_em.symmetry.asymmetric_unit`): a neighbor outside the
+            unit is searched as its symmetry mate inside it (every in-plane angle is
+            searched, so the mate's own angle needs no bookkeeping). Without it,
+            neighbors the template lacks are dropped.
         """
         if rings < 0 or level < 0 or seed_level < 0:
             raise ValueError("rings and levels must be >= 0")
@@ -446,8 +454,8 @@ class LocalHypotheses:
                 f"seed level {seed_level} is beyond the nside-{nside} grid"
             )
         ipix = np.asarray(ipix, dtype=np.int64)
-        inverse = np.full(12 * int(nside) ** 2, -1, dtype=np.int64)
-        inverse[ipix] = np.arange(ipix.size)
+        # the orientation row standing for each stage-grid pixel (or its mate)
+        stage_rows = level_rows(nside, ipix, level, symmetry)
 
         # every stage-grid pixel's ring neighborhood (padded)
         ring = ring_neighborhoods(nside_l, rings)
@@ -459,8 +467,7 @@ class LocalHypotheses:
             children, dtype=np.int64
         )
         widened = ring[members].reshape(n_cells, -1)
-        orientation = inverse[widened << (2 * level)]
-        orientation, n_orient = unique_rows(orientation)
+        orientation, n_orient = unique_rows(stage_rows[widened])
 
         # every filter of each orientation, as positions in the stage's rows
         o_count = space.n_orientations
