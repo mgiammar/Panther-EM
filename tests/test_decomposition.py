@@ -5,7 +5,8 @@ Covers:
 - precompute_volume_dft: shape, padding, edge-value handling
 - apply_fourier_filters: output shape and identity behavior
 - the pipeline's block order (complex: centered on DC) and recorded block energies
-- DecompositionResult: shape validation, index helpers, get_component, get_top_n
+- DecompositionResult: shape validation, index helpers, get_u/get_s/get_vh,
+  get_top_n
 - DecompositionResult save/load round-trip
 """
 
@@ -15,7 +16,12 @@ import h5py
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from scipy.ndimage import gaussian_filter
+from torch_fourier_slice.volume_utils import (
+    compute_cube_face_averages,
+    separable_sinc2_correction,
+)
 
 from panther_em.coordinates.spiral_polar import SpiralPolarTransform
 from panther_em.coordinates.warp_config import WarpConfig
@@ -26,6 +32,7 @@ from panther_em.decomposition.projections import (
     do_pipelined_projection_and_transforms,
     precompute_volume_dft,
     process_batch,
+    project_from_precomputed_dft,
 )
 from panther_em.decomposition.result import (
     DecompositionBase,
@@ -224,6 +231,35 @@ class TestPrecomputeVolumeDft:
         assert pw2 > pw1 > 0
 
 
+@pytest.mark.parametrize("pad_factor", [1.0, 2.0])
+@pytest.mark.parametrize("d", [16, 17])
+def test_projection_matches_real_space_sum(d, pad_factor):
+    """Odd or even, a blob at the volume center (d // 2) projects to the image center.
+
+    At the identity orientation, without the frequency cutoff, the projection is the
+    z-sum of the sinc^2-corrected (padded) volume.
+    """
+    c = d // 2
+    vol = np.zeros((d, d, d))
+    vol[c, c, c] = 1.0
+    vol[c - 3, c + 2, c + 1] = 0.5
+    vol = torch.tensor(gaussian_filter(vol, sigma=1.5), dtype=torch.float32)
+
+    dft, edge_value_scaled, pad_width = precompute_volume_dft(vol, pad_factor)
+    projection = project_from_precomputed_dft(
+        dft, torch.eye(3)[None], edge_value_scaled, pad_width, fftfreq_max=None
+    )[0]
+
+    assert projection.shape == (d, d)
+    assert divmod(int(projection.argmax()), d) == (c, c)
+
+    edge = compute_cube_face_averages(vol, n=4)
+    padded = F.pad(vol - edge, [pad_width] * 6)
+    reference = (padded / separable_sinc2_correction(padded.shape)).sum(0)
+    reference = reference[pad_width : pad_width + d, pad_width : pad_width + d]
+    torch.testing.assert_close(projection, reference + edge * d, atol=1e-6, rtol=0)
+
+
 # ===========================================================================
 # apply_fourier_filters
 # ===========================================================================
@@ -252,6 +288,14 @@ class TestApplyFourierFilters:
         filters = self._fft_filters(f=2, h=16, w=16)
         out = apply_fourier_filters(projs, filters)
         assert out.shape == (2, 3, 16, 16)
+
+    @pytest.mark.parametrize("w", [15, 16])
+    def test_identity_filter_rfft_path_odd_and_even(self, w):
+        projs = self._real_projections(b=2, h=15, w=w)
+        filters = self._rfft_filters(f=1, h=15, w=w)
+        out = apply_fourier_filters(projs, filters)
+        assert out.shape == (1, 2, 15, w)
+        torch.testing.assert_close(out[0], projs, atol=1e-5, rtol=0)
 
     def test_identity_filter_rfft_path(self):
         projs = self._real_projections(b=4, h=16, w=16)
@@ -517,54 +561,77 @@ class TestIsConjugateMode:
 
 
 # ===========================================================================
-# DecompositionResult — get_component
+# DecompositionBase — get_u / get_s / get_vh
 # ===========================================================================
 
 
-class TestGetComponent:
-    """get_component: retrieves correct shapes and applies conjugation."""
+class TestComponentGetters:
+    """get_u / get_s / get_vh: shapes, conjugation, dense/sparse parity."""
 
-    def test_scalar_indices_real(self):
+    @pytest.mark.parametrize(("is_complex", "k"), [(False, 1), (True, 2)])
+    def test_scalar_indices(self, is_complex: bool, k: int):
+        result = _make_result(is_complex=is_complex)
+        assert result.get_u(k, 0).shape == (NUM_VOL, NUM_FF, NUM_OR, 1)
+        assert result.get_s(k, 0).shape == (1,)
+        assert result.get_vh(k, 0).shape == (1, NUM_R)
+
+    def test_array_indices_match_storage(self):
         result = _make_result(is_complex=False)
-        u, s, vh = result.get_component(k_idx=1, eig_idx=0)
-        assert u.shape == (NUM_VOL, NUM_FF, NUM_OR, 1)
-        assert s.shape == (1,)
-        assert vh.shape == (1, NUM_R)
+        ks, ms = np.array([0, 2, 1]), np.array([1, 0, 2])
+        np.testing.assert_array_equal(result.get_u(ks, ms), result.U[..., ks, ms])
+        np.testing.assert_array_equal(result.get_s(ks, ms), result.S[ks, ms])
+        np.testing.assert_array_equal(result.get_vh(ks, ms), result.Vh[ks, ms])
 
-    def test_scalar_indices_complex(self):
-        result = _make_result(is_complex=True)
-        u, s, vh = result.get_component(k_idx=2, eig_idx=1)
-        assert u.shape == (NUM_VOL, NUM_FF, NUM_OR, 1)
-        assert s.shape == (1,)
-        assert vh.shape == (1, NUM_R)
-
-    def test_return_flags_subset(self):
+    def test_scalar_k_broadcasts_over_eig(self):
         result = _make_result(is_complex=False)
-        u, s, vh = result.get_component(
-            k_idx=1, eig_idx=0, return_u=False, return_s=True, return_vh=False
-        )
-        assert u is None
-        assert s is not None
-        assert vh is None
-
-    def test_all_false_raises(self):
-        result = _make_result(is_complex=False)
-        with pytest.raises(ValueError):
-            result.get_component(
-                k_idx=1, eig_idx=0, return_u=False, return_s=False, return_vh=False
-            )
+        sparse = result.to_sparse(n=K_MAX * EIG_MAX)
+        ms = np.arange(EIG_MAX)
+        for r in (result, sparse):
+            assert r.get_s(1, ms).shape == (EIG_MAX,)
+            np.testing.assert_array_equal(r.get_s(1, ms), result.S[1, ms])
 
     def test_negative_k_conjugates_real(self):
         result = _make_result(is_complex=False)
-        _, _, vh_pos = result.get_component(k_idx=2, eig_idx=0, return_u=False)
-        _, _, vh_neg = result.get_component(k_idx=-2, eig_idx=0, return_u=False)
-        np.testing.assert_array_almost_equal(vh_neg, vh_pos.conj())
+        np.testing.assert_array_equal(result.get_vh(-2, 0), result.get_vh(2, 0).conj())
+        np.testing.assert_array_equal(result.get_u(-2, 0), result.get_u(2, 0).conj())
+        np.testing.assert_array_equal(result.get_s(-2, 0), result.get_s(2, 0))
 
     def test_negative_k_no_conjugate_complex(self):
         result = _make_result(is_complex=True)
-        _, _, vh_neg = result.get_component(k_idx=-2, eig_idx=0, return_u=False)
         k_stored = result.k_to_stored(-2)
-        np.testing.assert_array_equal(vh_neg[0], result.Vh[k_stored, 0])
+        np.testing.assert_array_equal(result.get_vh(-2, 0)[0], result.Vh[k_stored, 0])
+
+    def test_conjugation_does_not_mutate_storage(self):
+        result = _make_result(is_complex=False)
+        u_before, vh_before = result.U.copy(), result.Vh.copy()
+        result.get_u(-2, 0)
+        result.get_vh(-2, 0)
+        np.testing.assert_array_equal(result.U, u_before)
+        np.testing.assert_array_equal(result.Vh, vh_before)
+
+    def test_sparse_matches_dense_including_missing_pairs(self):
+        result = _make_result(is_complex=False)
+        sparse = result.to_sparse(n=5)
+        truncated = sparse.to_dense()
+        # every pair, including negative k and pairs outside the stored top 5
+        ks, ms = np.meshgrid(
+            np.arange(-(K_MAX - 1), K_MAX), np.arange(EIG_MAX), indexing="ij"
+        )
+        ks, ms = ks.reshape(-1), ms.reshape(-1)
+        s = sparse.get_s(ks, ms)
+        assert (s == 0).sum() > 0  # some pairs are outside the stored set
+        np.testing.assert_array_equal(s, truncated.get_s(ks, ms))
+        np.testing.assert_array_equal(sparse.get_u(ks, ms), truncated.get_u(ks, ms))
+        np.testing.assert_array_equal(sparse.get_vh(ks, ms), truncated.get_vh(ks, ms))
+
+    def test_get_svd_tensors_matches_getters(self):
+        result = _make_result(is_complex=False)
+        indices = np.array([[1, 0], [-2, 1]])
+        u, s, vh = result.get_svd_tensors(indices, "cpu")
+        ks, ms = indices[:, 0], indices[:, 1]
+        np.testing.assert_array_equal(u.numpy(), result.get_u(ks, ms))
+        np.testing.assert_array_equal(s.numpy(), result.get_s(ks, ms))
+        np.testing.assert_array_equal(vh.numpy(), result.get_vh(ks, ms))
 
 
 # ===========================================================================
@@ -764,14 +831,14 @@ class TestMultiVolumeShapes:
                 coordinate_transform=None,
             )
 
-    def test_get_component_includes_volume_axis(self):
+    def test_get_u_includes_volume_axis(self):
         result = _make_result(is_complex=False, num_volumes=NUM_VOL)
-        u, _s, _vh = result.get_component(k_idx=1, eig_idx=0)
+        u = result.get_u(k_idx=1, eig_idx=0)
         assert u.shape == (NUM_VOL, NUM_FF, NUM_OR, 1)
 
     def test_volumes_have_independent_left_singular_vectors(self):
         result = _make_result(is_complex=False, num_volumes=NUM_VOL)
-        u, _s, _vh = result.get_component(k_idx=1, eig_idx=0)
+        u = result.get_u(k_idx=1, eig_idx=0)
         # Different volumes were filled with independent random data, so their
         # left-singular-vector slices should differ.
         assert not np.allclose(u[0], u[1])
