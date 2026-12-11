@@ -188,16 +188,47 @@ __device__ __forceinline__ void fold_high_bins(const InT* __restrict__ c, size_t
 // Register cap: 3 blocks/SM (<= 168 registers) where the working set fits, otherwise
 // 2 blocks/SM (<= 255) -- see min_blocks_per_sm.
 // ---------------------------------------------------------------------------
-constexpr unsigned min_blocks_per_sm(unsigned fmax, unsigned r) {
+// cos / sin (2 pi k / 32), in constant memory (warp-uniform, compile-time indices): the
+// psi modulation's harmonics at a thread's 64 sample offsets (step 6' of the kernel).
+__constant__ float kCos32[32] = {
+    1.000000000f, 0.980785280f, 0.923879533f, 0.831469612f,
+    0.707106781f, 0.555570233f, 0.382683432f, 0.195090322f,
+    0.000000000f, -0.195090322f, -0.382683432f, -0.555570233f,
+    -0.707106781f, -0.831469612f, -0.923879533f, -0.980785280f,
+    -1.000000000f, -0.980785280f, -0.923879533f, -0.831469612f,
+    -0.707106781f, -0.555570233f, -0.382683432f, -0.195090322f,
+    -0.000000000f, 0.195090322f, 0.382683432f, 0.555570233f,
+    0.707106781f, 0.831469612f, 0.923879533f, 0.980785280f,
+};
+__constant__ float kSin32[32] = {
+    0.000000000f, 0.195090322f, 0.382683432f, 0.555570233f,
+    0.707106781f, 0.831469612f, 0.923879533f, 0.980785280f,
+    1.000000000f, 0.980785280f, 0.923879533f, 0.831469612f,
+    0.707106781f, 0.555570233f, 0.382683432f, 0.195090322f,
+    0.000000000f, -0.195090322f, -0.382683432f, -0.555570233f,
+    -0.707106781f, -0.831469612f, -0.923879533f, -0.980785280f,
+    -1.000000000f, -0.980785280f, -0.923879533f, -0.831469612f,
+    -0.707106781f, -0.555570233f, -0.382683432f, -0.195090322f,
+};
+
+// Harmonics of the psi modulation (2 psi, 4 psi, 6 psi, 8 psi).
+constexpr unsigned kPsiHarmonics = 4;
+
+constexpr unsigned min_blocks_per_sm(unsigned fmax, unsigned r, bool mod = false) {
+  // the psi modulation holds 17 more values per thread through the maximum: at 3 blocks
+  // per SM (168 registers) the low-FMAX variants spill 116-248 bytes; 2 blocks leave 255
+  if (mod) return 2;
   if (fmax > 64) return 2;
   if (r == 2 && (fmax == 24 || fmax == 40 || fmax == 48 || fmax == 56)) return 2;
   return 3;
 }
 
-template <unsigned FMAX, unsigned R, typename InT>
-__global__ void __launch_bounds__(128, min_blocks_per_sm(FMAX, R))
+template <unsigned FMAX, unsigned R, typename InT, bool MOD>
+__global__ void __launch_bounds__(128, min_blocks_per_sm(FMAX, R, MOD))
 lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
                             float* __restrict__ s2, unsigned long long* __restrict__ argmax_packed,
+                            const float* __restrict__ hyp_scale,
+                            const float* __restrict__ psi_mod, unsigned n_mod,
                             unsigned F, unsigned P, unsigned Q, unsigned q_tiles,
                             unsigned hyp_offset) {
   static_assert(R == 2 || R == 4 || R == 8, "R in {2,4,8}");
@@ -256,10 +287,61 @@ lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
   // ---- 6. max / argmax over this thread's 128 psi samples ----
   //   wr[j] -> psi = R*j + h ;  wi[j] -> psi = R*j + h + T   (residues h and h + R/2)
   float best = -FLT_MAX; unsigned bidx = 0;
+  if constexpr (MOD) {
+    // ---- 6'. psi modulation (after-CTF normalization of an anisotropic noise): sample
+    //   i of hypothesis q is multiplied by
+    //     m(i) = m_0 + sum_l a_l cos(2 pi 2l i / NPSI) + b_l sin(2 pi 2l i / NPSI)
+    //   before the maximum (the moments keep the psi-RMS scale of 6b). Coefficient-major
+    //   psi_mod[c * n_mod + id], c = 0 (m_0), 2l - 1 (a_l), 2l (b_l). With i = R j + h
+    //   the angle is 2 pi l j / 32 (compile time) + 2 pi 2l h / NPSI (per thread), so
+    //   m = m_0 + sum_l Re(A_l e^{2 pi i l j / 32}), A_l = (a_l - i b_l) e^{2 pi i 2l h / NPSI}
+    //   (B_l likewise for the residue h + T). ----
+    const unsigned id = hyp_offset + (active ? q : 0u);
+    const float m0 = psi_mod[id];
+    float ar[kPsiHarmonics], ai[kPsiHarmonics], br[kPsiHarmonics], bi[kPsiHarmonics];
 #pragma unroll
-  for (unsigned j = 0; j < 64; ++j) {
-    if (wr[j] > best) { best = wr[j]; bidx = R * j + h; }
-    if (wi[j] > best) { best = wi[j]; bidx = R * j + h + T; }
+    for (unsigned l = 0; l < kPsiHarmonics; ++l) {
+      const float a = psi_mod[(2 * l + 1) * n_mod + id];
+      const float b = psi_mod[(2 * l + 2) * n_mod + id];
+      float sh, ch, st, ct;
+      sincospif(4.f * static_cast<float>((l + 1) * h) / static_cast<float>(NPSI), &sh, &ch);
+      sincospif(4.f * static_cast<float>((l + 1) * (h + T)) / static_cast<float>(NPSI), &st,
+                &ct);
+      ar[l] = a * ch + b * sh; ai[l] = a * sh - b * ch;
+      br[l] = a * ct + b * st; bi[l] = a * st - b * ct;
+    }
+    // m has period NPSI / 2 (only even harmonics): samples j and j + 32 share it
+#pragma unroll
+    for (unsigned j = 0; j < 32; ++j) {
+      float mr = m0, mi = m0;
+#pragma unroll
+      for (unsigned l = 0; l < kPsiHarmonics; ++l) {
+        const unsigned k = ((l + 1) * j) & 31u;
+        mr += ar[l] * kCos32[k] - ai[l] * kSin32[k];
+        mi += br[l] * kCos32[k] - bi[l] * kSin32[k];
+      }
+      const float vr = wr[j] * mr, vi = wi[j] * mi;
+      const float vr2 = wr[j + 32] * mr, vi2 = wi[j + 32] * mi;
+      if (vr > best) { best = vr; bidx = R * j + h; }
+      if (vi > best) { best = vi; bidx = R * j + h + T; }
+      if (vr2 > best) { best = vr2; bidx = R * (j + 32) + h; }
+      if (vi2 > best) { best = vi2; bidx = R * (j + 32) + h + T; }
+    }
+  } else {
+#pragma unroll
+    for (unsigned j = 0; j < 64; ++j) {
+      if (wr[j] > best) { best = wr[j]; bidx = R * j + h; }
+      if (wi[j] > best) { best = wi[j]; bidx = R * j + h + T; }
+    }
+  }
+  // ---- 6b. per-hypothesis scale s > 0 (after-CTF noise normalization): the
+  //   correlogram is linear in C, so max(s corr) = s max(corr), and the moment sums
+  //   scale by s and s^2. hyp_scale is indexed by the global hypothesis id. ----
+  if (hyp_scale != nullptr) {
+    const float sc = active ? hyp_scale[hyp_offset + q] : 1.f;
+    best *= sc;
+    dc *= sc;
+    pw *= sc * sc;
   }
   if (!active) best = -FLT_MAX;
   // Flat (hypothesis, psi) index, global across hypothesis batches via hyp_offset so the
@@ -297,32 +379,42 @@ lean_irfft_stats_transposed(const InT* __restrict__ c, float* __restrict__ s1,
 // ---------------------------------------------------------------------------
 template <unsigned FMAX, unsigned R, typename InT>
 inline void launch_lean_transposed_fmax(const InT* c, float* s1, float* s2, unsigned long long* pk,
-                                        unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
-                                        cudaStream_t stream) {
+                                        const float* hyp_scale, const float* psi_mod,
+                                        unsigned n_mod, unsigned F, unsigned P, unsigned Q,
+                                        unsigned hyp_offset, cudaStream_t stream) {
   constexpr unsigned PAIRS = 128 / (R / 2);
   const unsigned q_tiles = (Q + PAIRS - 1) / PAIRS;
-  lean_irfft_stats_transposed<FMAX, R, InT><<<P * q_tiles, 128, 0, stream>>>(
-      c, s1, s2, pk, F, P, Q, q_tiles, hyp_offset);
+  if (psi_mod != nullptr)
+    lean_irfft_stats_transposed<FMAX, R, InT, true><<<P * q_tiles, 128, 0, stream>>>(
+        c, s1, s2, pk, hyp_scale, psi_mod, n_mod, F, P, Q, q_tiles, hyp_offset);
+  else
+    lean_irfft_stats_transposed<FMAX, R, InT, false><<<P * q_tiles, 128, 0, stream>>>(
+        c, s1, s2, pk, hyp_scale, psi_mod, n_mod, F, P, Q, q_tiles, hyp_offset);
 }
 
 template <unsigned FMAX, unsigned R, typename InT>
 inline void launch_lean_by_fmax(const InT* c, float* s1, float* s2, unsigned long long* pk,
+                                const float* hyp_scale, const float* psi_mod, unsigned n_mod,
                                 unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
                                 cudaStream_t stream) {
   if constexpr (FMAX > 8) {
     if (F <= FMAX - 8)
-      return launch_lean_by_fmax<FMAX - 8, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+      return launch_lean_by_fmax<FMAX - 8, R, InT>(c, s1, s2, pk, hyp_scale, psi_mod, n_mod, F, P,
+                                                   Q, hyp_offset, stream);
   }
-  launch_lean_transposed_fmax<FMAX, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+  launch_lean_transposed_fmax<FMAX, R, InT>(c, s1, s2, pk, hyp_scale, psi_mod, n_mod, F, P, Q,
+                                            hyp_offset, stream);
 }
 
 // F in [1, 32R + 1] (i.e. NumFreq <= n_psi/2 + 1).
 template <unsigned R, typename InT>
 inline void launch_lean_transposed(const InT* c, float* s1, float* s2, unsigned long long* pk,
+                                   const float* hyp_scale, const float* psi_mod, unsigned n_mod,
                                    unsigned F, unsigned P, unsigned Q, unsigned hyp_offset,
                                    cudaStream_t stream) {
   constexpr unsigned FTOP = ((32 * R + 1) + 7) / 8 * 8;  // ceil8(NPSI/2 + 1): 72 (R=2), 136 (R=4), 264 (R=8)
-  launch_lean_by_fmax<FTOP, R, InT>(c, s1, s2, pk, F, P, Q, hyp_offset, stream);
+  launch_lean_by_fmax<FTOP, R, InT>(c, s1, s2, pk, hyp_scale, psi_mod, n_mod, F, P, Q, hyp_offset,
+                                    stream);
 }
 
 // ---------------------------------------------------------------------------

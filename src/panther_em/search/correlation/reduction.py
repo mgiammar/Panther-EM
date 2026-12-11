@@ -44,6 +44,11 @@ if TYPE_CHECKING:
     from panther_em.search.hypotheses import HypBatch
 
 
+#: Harmonics of the psi modulation the reductions apply (2 psi ... 8 psi), and its
+#: coefficient rows ``(m_0, a_1, b_1, ..., a_4, b_4)`` (the fused kernel's layout).
+PSI_MOD_HARMONICS = 4
+PSI_MOD_ROWS = 2 * PSI_MOD_HARMONICS + 1
+
 # --------------------------------------------------------------------------- #
 # The reference reduction of one batch
 # --------------------------------------------------------------------------- #
@@ -64,19 +69,25 @@ def hermitian_spectrum(spectrum: torch.Tensor, n_psi: int) -> tuple[torch.Tensor
 
 
 def max_spectrum(
-    spectrum: torch.Tensor, n_psi: int
+    spectrum: torch.Tensor, n_psi: int, modulation: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(vmax, amax)`` of :func:`reduce_spectrum` without the moment sums."""
+    """``(vmax, amax)`` of :func:`reduce_spectrum` without the moment sums.
+
+    ``modulation``, broadcastable to the ``(P, N, n_psi)`` correlogram, multiplies
+    every sample before the maximum (psi-resolved normalization).
+    """
     corr = torch.fft.irfft(
         hermitian_spectrum(spectrum, n_psi)[0], n=n_psi, dim=-1, norm="forward"
     )
+    if modulation is not None:
+        corr = corr * modulation
     vmax, amax = corr.reshape(corr.shape[0], -1).max(dim=1)
 
     return vmax, amax
 
 
 def reduce_spectrum(
-    spectrum: torch.Tensor, n_psi: int
+    spectrum: torch.Tensor, n_psi: int, modulation: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Per-pixel reduction of one batch's angular spectrum.
 
@@ -86,6 +97,9 @@ def reduce_spectrum(
         ``(P, N, F)`` complex rfft-form angular spectrum ``C`` of ``N`` hypotheses.
     n_psi : int
         In-plane angles recovered by ``irfft(C, n=n_psi, norm="forward")``.
+    modulation : torch.Tensor, optional
+        ``(N, n_psi)`` factor of every sample, applied before the maximum only (the
+        moments stay those of the spectrum; psi-resolved normalization).
 
     Returns
     -------
@@ -122,6 +136,8 @@ def reduce_spectrum(
         per_hyp = per_hyp - n_psi * (2.0 * power[..., -1] - re[..., -1] * re[..., -1])
     s2 = per_hyp.sum(dim=1)
 
+    if modulation is not None:
+        corr = corr * modulation
     vmax, amax = corr.reshape(p, -1).max(dim=1)
     return s1, s2, vmax, amax
 
@@ -185,13 +201,31 @@ class BlockStats(ABC):
         ``(n_sub * gemm_pixels,)`` float32 first and second moment sums.
     n_evaluated : int
         ``(hypothesis, psi)`` pairs every pixel of the block has seen.
+    hyp_scale : torch.Tensor or None
+        ``(n_virtual,)`` float32 factor of every hypothesis's correlogram, by virtual
+        id (after-CTF noise normalization; ones when unset). Allocated when
+        ``n_virtual`` is given and written in place by :meth:`set_scale`, so a
+        captured loop keeps reading the current factors.
+    psi_mod : torch.Tensor or None
+        ``(9, n_virtual)`` float32 psi modulation coefficients by virtual id
+        (:func:`panther_em.search.normalization.psi_modulation`), allocated when the
+        stats are built ``modulated`` (identity until :meth:`set_scale` writes them).
+        Whether a loop runs the modulated reduction is fixed when it is built (a
+        captured graph bakes the kernel in).
     """
 
     #: Whether the reduction runs on the fused kernel (and the loop may be graphed).
     fused: bool = False
 
     def __init__(
-        self, *, n_sub: int, gemm_pixels: int, n_psi: int, device: torch.device
+        self,
+        *,
+        n_sub: int,
+        gemm_pixels: int,
+        n_psi: int,
+        device: torch.device,
+        n_virtual: int | None = None,
+        modulated: bool = False,
     ) -> None:
         self.n_sub = int(n_sub)
         self.gemm_pixels = int(gemm_pixels)
@@ -201,6 +235,67 @@ class BlockStats(ABC):
         self.corr_sum = torch.zeros(n, device=self.device, dtype=torch.float32)
         self.corr_sum2 = torch.zeros(n, device=self.device, dtype=torch.float32)
         self.n_evaluated = 0
+        self.hyp_scale: torch.Tensor | None = (
+            None
+            if n_virtual is None
+            else torch.ones(int(n_virtual), device=self.device, dtype=torch.float32)
+        )
+        self.scaled = False
+        self.modulated = bool(modulated)
+        self.psi_mod: torch.Tensor | None = None
+        if self.modulated:
+            if n_virtual is None:
+                raise ValueError("modulated block statistics need n_virtual")
+            self.psi_mod = torch.zeros(
+                (PSI_MOD_ROWS, int(n_virtual)), device=self.device, dtype=torch.float32
+            )
+            self.psi_mod[0] = 1.0
+            # (9, n_psi) cos / sin basis of the reference reduction's modulation
+            i = torch.arange(self.n_psi, device=self.device, dtype=torch.float64)
+            rows = [torch.ones_like(i)]
+            for j in range(1, PSI_MOD_HARMONICS + 1):
+                ang = 2 * torch.pi * 2 * j * i / self.n_psi
+                rows += [torch.cos(ang), torch.sin(ang)]
+            self.psi_basis = torch.stack(rows).to(torch.float32)
+
+    @torch.no_grad()
+    def set_scale(
+        self, scale: torch.Tensor | None, modulation: torch.Tensor | None = None
+    ) -> None:
+        """Set every hypothesis's factor by virtual id (``None``: all ones).
+
+        Written in place into :attr:`hyp_scale` (on the caller's stream), so a loop
+        captured as a CUDA graph reads the factors of the current image set.
+        ``modulation`` (``(9, n_virtual)``, :attr:`psi_mod`'s layout) needs stats built
+        ``modulated``; ``None`` resets them to the identity.
+        """
+        if modulation is not None and not self.modulated:
+            raise ValueError("psi modulation needs block statistics built modulated")
+        if self.psi_mod is not None:
+            if modulation is None:
+                self.psi_mod.zero_()
+                self.psi_mod[0] = 1.0
+            else:
+                if tuple(modulation.shape) != tuple(self.psi_mod.shape):
+                    raise ValueError(
+                        f"modulation must have shape {tuple(self.psi_mod.shape)}, got "
+                        f"{tuple(modulation.shape)}"
+                    )
+                self.psi_mod.copy_(modulation)
+        if scale is None:
+            if self.hyp_scale is not None and self.scaled:
+                self.hyp_scale.fill_(1.0)
+            self.scaled = False
+            return
+        if self.hyp_scale is None:
+            raise ValueError("these block statistics were built without n_virtual")
+        if tuple(scale.shape) != tuple(self.hyp_scale.shape):
+            raise ValueError(
+                f"scale must have shape {tuple(self.hyp_scale.shape)}, got "
+                f"{tuple(scale.shape)}"
+            )
+        self.hyp_scale.copy_(scale)
+        self.scaled = True
 
     def rows(self, sub: int) -> slice:
         """The block rows of GEMM sub-batch ``sub``."""
@@ -269,10 +364,22 @@ class TorchBlockStats(BlockStats):
     """The reference reduction: ``irfft``, Parseval moments and argmax per batch."""
 
     def __init__(
-        self, *, n_sub: int, gemm_pixels: int, n_psi: int, device: torch.device
+        self,
+        *,
+        n_sub: int,
+        gemm_pixels: int,
+        n_psi: int,
+        device: torch.device,
+        n_virtual: int | None = None,
+        modulated: bool = False,
     ) -> None:
         super().__init__(
-            n_sub=n_sub, gemm_pixels=gemm_pixels, n_psi=n_psi, device=device
+            n_sub=n_sub,
+            gemm_pixels=gemm_pixels,
+            n_psi=n_psi,
+            device=device,
+            n_virtual=n_virtual,
+            modulated=modulated,
         )
         n = self.n_sub * self.gemm_pixels
         self.best_corr = torch.full((n,), float("-inf"), device=self.device)
@@ -288,7 +395,17 @@ class TorchBlockStats(BlockStats):
 
     def _consume(self, spectrum: Spectrum, batch: HypBatch, rows: slice) -> None:
         n_psi = self.n_psi
-        s1, s2, vmax, amax = reduce_spectrum(spectrum.pnf(), n_psi)
+        pnf = spectrum.pnf()
+        first = batch.virtual_offset
+        if self.scaled:
+            assert self.hyp_scale is not None
+            factor = self.hyp_scale[first : first + batch.size]
+            pnf = pnf.to(torch.complex64) * factor[None, :, None]
+        modulation = None
+        if self.psi_mod is not None:
+            coeffs = self.psi_mod[:, first : first + batch.size]  # (9, N)
+            modulation = (coeffs.T @ self.psi_basis)[None]  # (1, N, n_psi)
+        s1, s2, vmax, amax = reduce_spectrum(pnf, n_psi, modulation)
         self.corr_sum[rows] += s1
         self.corr_sum2[rows] += s2
         best = self.best_corr[rows]
@@ -317,10 +434,22 @@ class LeanBlockStats(BlockStats):
     fused = True
 
     def __init__(
-        self, *, n_sub: int, gemm_pixels: int, n_psi: int, device: torch.device
+        self,
+        *,
+        n_sub: int,
+        gemm_pixels: int,
+        n_psi: int,
+        device: torch.device,
+        n_virtual: int | None = None,
+        modulated: bool = False,
     ) -> None:
         super().__init__(
-            n_sub=n_sub, gemm_pixels=gemm_pixels, n_psi=n_psi, device=device
+            n_sub=n_sub,
+            gemm_pixels=gemm_pixels,
+            n_psi=n_psi,
+            device=device,
+            n_virtual=n_virtual,
+            modulated=modulated,
         )
         sentinel = fused_kernel_loader.lean_sentinel_packed()
         if sentinel is None:
@@ -341,6 +470,10 @@ class LeanBlockStats(BlockStats):
             decode=False,
             hyp_offset=batch.virtual_offset,
             outs=[self.corr_sum[rows], self.corr_sum2[rows], self.best_packed[rows]],
+            # always the buffer (ones when unset; x * 1.0f is exact), so a captured
+            # graph reads whatever factors set_scale writes later
+            hyp_scale=self.hyp_scale,
+            psi_mod=self.psi_mod,
         )
         if ran is None:
             raise RuntimeError(
@@ -372,12 +505,19 @@ def fused_stats_supported(spec: SpectrumSpec) -> bool:
     )
 
 
-def make_block_stats(spec: SpectrumSpec, *, fused: bool) -> BlockStats:
-    """A fresh block accumulator for ``spec`` (the fused kernel when ``fused``)."""
+def make_block_stats(
+    spec: SpectrumSpec, *, fused: bool, modulated: bool = False
+) -> BlockStats:
+    """A fresh block accumulator for ``spec`` (the fused kernel when ``fused``).
+
+    ``modulated`` builds it for psi-resolved normalization (:attr:`BlockStats.psi_mod`).
+    """
     cls: type[BlockStats] = LeanBlockStats if fused else TorchBlockStats
     return cls(
         n_sub=spec.n_sub,
         gemm_pixels=spec.gemm_pixels,
         n_psi=spec.n_psi,
         device=spec.device,
+        n_virtual=spec.n_virtual,
+        modulated=modulated,
     )

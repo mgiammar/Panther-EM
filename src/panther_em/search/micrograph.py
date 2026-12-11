@@ -7,18 +7,27 @@
 - ``level (H, W)``: the relative local noise level, the mean over the template's
   support disk at every pixel of the image flattened by its own noise curve inside
   the band (mean 1).
+- ``mask (H, W)``: optional, the pixels a particle center may lie on; only those
+  are searched.
+- ``hypothesis_scale (D, N)``: optional, the factor every ``(plane, template row)``
+  hypothesis's correlation is multiplied by (after-CTF noise normalization,
+  :mod:`panther_em.search.normalization`).
+- ``psi_modulation (D, N, 9)``: optional, its in-plane (psi) modulation: each psi
+  sample of a hypothesis is further multiplied by ``m(i)`` before the maximum
+  (:func:`panther_em.search.normalization.psi_modulation`).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import h5py
 import torch
 
-from panther_em._hdf5 import check_format, write_format
+from panther_em._hdf5 import check_format, create_dataset, write_format
 from panther_em.filters.curves import curve_to_grid
+from panther_em.search.correlation.reduction import PSI_MOD_ROWS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -50,7 +59,7 @@ def disk_mean(values: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
     )
 
     # Windowed re-centering to per-pixel
-    r0, c0 = (k_h - 1) // 2, (k_w - 1) // 2
+    r0, c0 = k_h // 2, k_w // 2  # the support's center, the FFT center
     window = (slice(r0, r0 + h), slice(c0, c0 + w))
 
     mean: torch.Tensor = numerator[window] / denominator[window].clamp_min(1e-12)
@@ -81,6 +90,25 @@ class Micrograph:
         ``(H, W)`` float32 CPU relative noise level (mean 1).
     pixel_size : float
         Angstrom per pixel, for the B-factor envelope of the signal weight.
+    mask : torch.Tensor, optional
+        ``(H, W)`` bool CPU mask in image coordinates: ``True`` where a particle center
+        may lie. Only those pixels are searched (the search grid's position ``(r, c)``
+        is the box centered on image pixel ``(r + kH // 2, c + kW // 2)``). THe other
+        positions are labeled ``MASKED``. ``None`` (default) searches every position.
+        A mask over search positions instead of image pixels may be supported later.
+    hypothesis_scale : torch.Tensor, optional
+        ``(D, N)`` float64 CPU factor (finite, positive) of every ``(plane, template
+        row)`` hypothesis: the search multiplies that hypothesis's correlation by it
+        and the threshold test its noise variances by its square. Set by
+        :func:`panther_em.search.normalization.normalize`; ``None`` (default) leaves
+        every hypothesis unscaled.
+    psi_modulation : torch.Tensor, optional
+        ``(D, N, 9)`` float64 CPU coefficients ``(m_0, a_1, b_1, ..., a_4, b_4)`` of
+        every hypothesis's psi modulation ``m(i)`` (needs ``hypothesis_scale``): the
+        search multiplies psi sample ``i`` by ``hypothesis_scale * m(i)`` before the
+        maximum and the moments by ``hypothesis_scale`` alone; the threshold test
+        takes the largest factor. Set by
+        :func:`panther_em.search.normalization.normalize` with ``psi_harmonics > 0``.
     """
 
     name: str
@@ -91,6 +119,9 @@ class Micrograph:
     signal: torch.Tensor
     level: torch.Tensor
     pixel_size: float
+    mask: torch.Tensor | None = None
+    hypothesis_scale: torch.Tensor | None = None
+    psi_modulation: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Validate (never coerce); see :meth:`prepare`."""
@@ -145,6 +176,46 @@ class Micrograph:
         if not self.pixel_size > 0.0:
             raise ValueError("pixel_size must be positive")
 
+        m = self.mask
+        if m is not None and (
+            tuple(m.shape) != (h, w)
+            or m.dtype is not torch.bool
+            or m.device.type != "cpu"
+        ):
+            raise ValueError(f"mask must be a bool CPU {(h, w)} tensor")
+
+        hs = self.hypothesis_scale
+        if hs is not None:
+            if (
+                hs.dim() != 2
+                or int(hs.shape[0]) != n_planes
+                or hs.dtype is not torch.float64
+                or hs.device.type != "cpu"
+            ):
+                raise ValueError(
+                    f"hypothesis_scale must be a float64 CPU ({n_planes}, N) tensor"
+                )
+            if not bool(torch.isfinite(hs).all()) or bool((hs <= 0).any()):
+                raise ValueError("hypothesis_scale must be finite and positive")
+
+        pm = self.psi_modulation
+        if pm is not None:
+            if hs is None:
+                raise ValueError("psi_modulation needs hypothesis_scale")
+            if (
+                pm.dim() != 3
+                or tuple(pm.shape[:2]) != tuple(hs.shape)
+                or int(pm.shape[2]) != PSI_MOD_ROWS
+                or pm.dtype is not torch.float64
+                or pm.device.type != "cpu"
+            ):
+                raise ValueError(
+                    f"psi_modulation must be a float64 CPU {(*hs.shape, PSI_MOD_ROWS)} "
+                    "tensor"
+                )
+            if not bool(torch.isfinite(pm).all()):
+                raise ValueError("psi_modulation must be finite")
+
     @classmethod
     def prepare(
         cls,
@@ -155,6 +226,7 @@ class Micrograph:
         table: PerSpatialFrequencyErrorTable,
         *,
         pixel_size: float,
+        mask: torch.Tensor | None = None,
     ) -> Micrograph:
         """Whiten one micrograph and estimate its noise-model curves and level map.
 
@@ -174,6 +246,8 @@ class Micrograph:
             the curves, its support disk the level map.
         pixel_size : float
             Angstrom per pixel.
+        mask : torch.Tensor, optional
+            ``(H, W)`` bool mask for pixels with a valid a particle center.
 
         Returns
         -------
@@ -232,7 +306,25 @@ class Micrograph:
         image_noise = ring_mean(power) / float(h * w)  # the unfiltered image's curve
         level = _level_map(spectrum, image_noise, freq, table.support, whitening, shape)
 
-        return cls(str(name), image, ctf, freq, noise, signal, level, float(pixel_size))
+        return cls(
+            str(name),
+            image,
+            ctf,
+            freq,
+            noise,
+            signal,
+            level,
+            float(pixel_size),
+            mask=None if mask is None else mask.to("cpu"),
+        )
+
+    def with_mask(self, mask: torch.Tensor | None) -> Micrograph:
+        """A copy searched under ``mask`` (``(H, W)`` bool, moved to the CPU)."""
+        return replace(self, mask=None if mask is None else mask.to("cpu"))
+
+    def to(self, device: torch.device | str) -> Micrograph:
+        """A copy with image and CTF planes on ``device`` (curves and mask stay)."""
+        return replace(self, image=self.image.to(device), ctf=self.ctf.to(device))
 
     # -- sizes -----------------------------------------------------------------
 
@@ -261,6 +353,12 @@ class Micrograph:
             f.attrs["pixel_size"] = self.pixel_size
             for field in ("image", "ctf", "frequencies", "noise", "signal", "level"):
                 f[field] = getattr(self, field).cpu().numpy()
+            if self.mask is not None:
+                create_dataset(f, "mask", self.mask.numpy())
+            if self.hypothesis_scale is not None:
+                create_dataset(f, "hypothesis_scale", self.hypothesis_scale.numpy())
+            if self.psi_modulation is not None:
+                create_dataset(f, "psi_modulation", self.psi_modulation.numpy())
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device | str = "cpu") -> Micrograph:
@@ -272,16 +370,24 @@ class Micrograph:
                 return torch.from_numpy(f[field][()])
 
             name = f.attrs["name"]
-            return cls(
+            micrograph = cls(
                 name=name.decode() if isinstance(name, bytes) else str(name),
-                image=read("image").to(device),
-                ctf=read("ctf").to(device),
+                image=read("image"),
+                ctf=read("ctf"),
                 frequencies=read("frequencies"),
                 noise=read("noise"),
                 signal=read("signal"),
                 level=read("level"),
                 pixel_size=float(f.attrs["pixel_size"]),
+                mask=read("mask") if "mask" in f else None,
+                hypothesis_scale=(
+                    read("hypothesis_scale") if "hypothesis_scale" in f else None
+                ),
+                psi_modulation=(
+                    read("psi_modulation") if "psi_modulation" in f else None
+                ),
             )
+        return micrograph.to(device)
 
 
 def _level_map(

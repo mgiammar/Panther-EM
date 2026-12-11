@@ -107,6 +107,13 @@ class StageRunner:
         Print a progress bar per stage.
     local_bytes : int, optional
         Working-memory budget of one chunk of a local stage's tiles.
+    hypothesis_scale : torch.Tensor, optional
+        ``(D, FF * O)`` factor of every ``(plane, template)`` hypothesis (after-CTF
+        noise normalization), handed to every correlation.
+    psi_modulation : torch.Tensor, optional
+        ``(D, FF * O, 9)`` psi modulation of every hypothesis
+        (:func:`panther_em.search.normalization.psi_modulation`), handed to every
+        correlation with ``hypothesis_scale``.
 
     Attributes
     ----------
@@ -126,6 +133,8 @@ class StageRunner:
         timeline: Timeline | None = None,
         show_progress: bool = False,
         local_bytes: int = 512 * 1024**2,
+        hypothesis_scale: torch.Tensor | None = None,
+        psi_modulation: torch.Tensor | None = None,
     ) -> None:
         self.images = images
         self.geometry = geometry
@@ -135,6 +144,8 @@ class StageRunner:
         self.timeline = timeline or Timeline(device)
         self.show_progress = show_progress
         self.local_bytes = int(local_bytes)
+        self.hypothesis_scale = hypothesis_scale
+        self.psi_modulation = psi_modulation
         self.store: FeatureStore | None = None
 
     def release(self) -> None:
@@ -177,7 +188,13 @@ class StageRunner:
         loop_plan = LoopPlan.create(plan.stage, store, step.memory)
         self.timeline.mark(f"stage{plan.index}:planned")
         if plan.local is None:
-            maps = self.correlator.run(store, loop_plan, progress=progress)
+            maps = self.correlator.run(
+                store,
+                loop_plan,
+                progress=progress,
+                scale=self.hypothesis_scale,
+                modulation=self.psi_modulation,
+            )
         else:
             assert band.cells is not None
             maps = self.correlator.run_local(
@@ -186,6 +203,8 @@ class StageRunner:
                 LocalWork(band.cells, plan.local.rows),
                 chunk_bytes=self.local_bytes,
                 progress=progress,
+                scale=self.hypothesis_scale,
+                modulation=self.psi_modulation,
             )
         self._synchronize()
         t2 = time.perf_counter()

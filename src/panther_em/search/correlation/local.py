@@ -135,6 +135,8 @@ def correlate_local(
     chunk_bytes: int,
     progress: Callable[[int], None] | None = None,
     out: StageMaps | None = None,
+    scale: torch.Tensor | None = None,
+    modulation: torch.Tensor | None = None,
 ) -> StageMaps:
     """Score every store column over its group's hypotheses (see the module notes).
 
@@ -156,6 +158,13 @@ def correlate_local(
         ``progress(n_columns_done)``.
     out : StageMaps, optional
         Maps to fill in place (allocated by the caller, on its stream).
+    scale : torch.Tensor, optional
+        ``(D_sel, N_sel)`` factor of every (selected plane, selected row) hypothesis;
+        ``forms`` must have been built with the same factors.
+    modulation : torch.Tensor, optional
+        ``(D_sel, N_sel, 9)`` psi modulation coefficients
+        (:func:`panther_em.search.normalization.psi_modulation`): each psi sample is
+        further multiplied by its ``m(i)`` before the maximum (not the moments).
     """
     hyps = plan.hyps
     device = store.device
@@ -192,6 +201,28 @@ def correlate_local(
     columns, valid, tile_cell = make_tiles(work.cells, tile)
     template_rows = hyps.template_rows(device)[work.rows.to(device)]  # (G, W)
     group_rows = work.rows.to(device)
+    if scale is not None:
+        if tuple(scale.shape) != (n_planes, n_sel):
+            raise ValueError(
+                f"scale must be ({n_planes}, {n_sel}), got {tuple(scale.shape)}"
+            )
+        if forms.n_form_planes != n_planes:
+            raise ValueError("scaled hypotheses need per-plane moment forms")
+        scale = scale.to(device, torch.float32)
+    basis = None
+    if modulation is not None:
+        if tuple(modulation.shape[:2]) != (n_planes, n_sel):
+            raise ValueError(
+                f"modulation must be ({n_planes}, {n_sel}, 9), got "
+                f"{tuple(modulation.shape)}"
+            )
+        modulation = modulation.to(device, torch.float32)
+        i = torch.arange(n_psi, device=device, dtype=torch.float64)
+        rows = [torch.ones_like(i)]
+        for j in range(1, (int(modulation.shape[-1]) - 1) // 2 + 1):
+            ang = 2 * torch.pi * 2 * j * i / n_psi
+            rows += [torch.cos(ang), torch.sin(ang)]
+        basis = torch.stack(rows).to(torch.float32)  # (9, n_psi)
     per_tile = (
         8 * tile * n_planes * width * (3 * n_freq + n_psi)
         + 16 * (tile * n_planes + width) * cells_total
@@ -252,8 +283,21 @@ def correlate_local(
                 nt, run.num_k, n_planes, tile, width
             ).permute(0, 3, 2, 4, 1)
 
+        if scale is not None:
+            factor = scale[:, group_rows[cell]].permute(1, 0, 2)  # (nt, D, W)
+            spectrum *= factor[:, None, :, :, None]
+        samples = None
+        if modulation is not None:
+            assert basis is not None
+            coeffs = modulation[:, group_rows[cell]].permute(
+                1, 0, 2, 3
+            )  # (nt, D, W, 9)
+            samples = (coeffs @ basis).reshape(nt, 1, n_planes * width, n_psi)
+            samples = samples.expand(nt, tile, n_planes * width, n_psi).reshape(
+                nt * tile, n_planes * width, n_psi
+            )
         vmax, amax = max_spectrum(
-            spectrum.reshape(nt * tile, n_planes * width, n_freq), n_psi
+            spectrum.reshape(nt * tile, n_planes * width, n_freq), n_psi, samples
         )
         slot = amax // n_psi
         w_slot = slot % width

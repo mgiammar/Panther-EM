@@ -52,7 +52,9 @@ static int64_t sentinel_packed_i64() {
  */
 std::vector<torch::Tensor>
 lean_irfft_stats_transposed(torch::Tensor c, int64_t num_psi, int64_t hyp_offset,
-                            std::vector<torch::Tensor> outs) {
+                            std::vector<torch::Tensor> outs,
+                            c10::optional<torch::Tensor> hyp_scale,
+                            c10::optional<torch::Tensor> psi_mod) {
   TORCH_CHECK(c.is_cuda(), "c must be CUDA");
   TORCH_CHECK(c.dim() == 3, "c must be (NumFreq, P, Q) [or (NumFreq, P, 2Q) float16]");
   TORCH_CHECK(c.is_contiguous(),
@@ -109,6 +111,32 @@ lean_irfft_stats_transposed(torch::Tensor c, int64_t num_psi, int64_t hyp_offset
   float *s2_ptr = s2.data_ptr<float>();
   unsigned long long *packed_ptr =
       reinterpret_cast<unsigned long long *>(argmax_packed.data_ptr<int64_t>());
+  const float *scale_ptr = nullptr;
+  if (hyp_scale.has_value() && hyp_scale->defined()) {
+    const torch::Tensor &sc = *hyp_scale;
+    TORCH_CHECK(sc.is_cuda() && sc.device() == c.device(),
+                "hyp_scale must be on c's device");
+    TORCH_CHECK(sc.dtype() == torch::kFloat32 && sc.dim() == 1 && sc.is_contiguous(),
+                "hyp_scale must be a contiguous 1-D float32 tensor");
+    TORCH_CHECK(sc.numel() >= hyp_offset + static_cast<int64_t>(q_total),
+                "hyp_scale must cover hypotheses [0, hyp_offset + Q)");
+    scale_ptr = sc.data_ptr<float>();
+  }
+  const float *mod_ptr = nullptr;
+  unsigned int n_mod = 0;
+  if (psi_mod.has_value() && psi_mod->defined()) {
+    const torch::Tensor &pm = *psi_mod;
+    TORCH_CHECK(pm.is_cuda() && pm.device() == c.device(), "psi_mod must be on c's device");
+    TORCH_CHECK(pm.dtype() == torch::kFloat32 && pm.dim() == 2 && pm.is_contiguous(),
+                "psi_mod must be a contiguous 2-D float32 tensor");
+    TORCH_CHECK(pm.size(0) == 2 * lean::kPsiHarmonics + 1,
+                "psi_mod must hold 1 + 2 x ", lean::kPsiHarmonics, " coefficient rows, got ",
+                pm.size(0));
+    TORCH_CHECK(pm.size(1) >= hyp_offset + static_cast<int64_t>(q_total),
+                "psi_mod must cover hypotheses [0, hyp_offset + Q)");
+    mod_ptr = pm.data_ptr<float>();
+    n_mod = static_cast<unsigned int>(pm.size(1));
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const auto off = static_cast<unsigned int>(hyp_offset);
 
@@ -117,24 +145,30 @@ lean_irfft_stats_transposed(torch::Tensor c, int64_t num_psi, int64_t hyp_offset
     const float2 *ptr =
         reinterpret_cast<const float2 *>(c.data_ptr<c10::complex<float>>());
     if (r == 8)
-      lean::launch_lean_transposed<8, float2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<8, float2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                              mod_ptr, n_mod,
                                               num_freq, p_total, q_total, off, stream);
     else if (r == 4)
-      lean::launch_lean_transposed<4, float2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<4, float2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                              mod_ptr, n_mod,
                                               num_freq, p_total, q_total, off, stream);
     else
-      lean::launch_lean_transposed<2, float2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<2, float2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                              mod_ptr, n_mod,
                                               num_freq, p_total, q_total, off, stream);
   } else {
     const __half2 *ptr = reinterpret_cast<const __half2 *>(c.data_ptr());
     if (r == 8)
-      lean::launch_lean_transposed<8, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<8, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                               mod_ptr, n_mod,
                                                num_freq, p_total, q_total, off, stream);
     else if (r == 4)
-      lean::launch_lean_transposed<4, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<4, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                               mod_ptr, n_mod,
                                                num_freq, p_total, q_total, off, stream);
     else
-      lean::launch_lean_transposed<2, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr,
+      lean::launch_lean_transposed<2, __half2>(ptr, s1_ptr, s2_ptr, packed_ptr, scale_ptr,
+                                               mod_ptr, n_mod,
                                                num_freq, p_total, q_total, off, stream);
   }
   auto launch_err = cudaGetLastError();
@@ -181,9 +215,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("lean_irfft_stats_transposed", &lean_irfft_stats_transposed,
         "Register-resident kernel for (NumFreq, P, Q) complex64/complex32/"
         "float16-pairs input, num_psi in {128, 256, 512}; optionally accumulates into "
-        "caller-owned [corr_sum, corr_sum2, best_packed] with a global hyp_offset",
+        "caller-owned [corr_sum, corr_sum2, best_packed] with a global hyp_offset; "
+        "an optional float32 hyp_scale (indexed by global hypothesis id) multiplies "
+        "each hypothesis's correlogram; an optional float32 (9, n) psi_mod (coefficient-"
+        "major m_0, a_1, b_1, ..., a_4, b_4) multiplies its psi samples before the maximum",
         pybind11::arg("c"), pybind11::arg("num_psi"), pybind11::arg("hyp_offset") = 0,
-        pybind11::arg("outs") = std::vector<torch::Tensor>{});
+        pybind11::arg("outs") = std::vector<torch::Tensor>{},
+        pybind11::arg("hyp_scale") = c10::optional<torch::Tensor>{},
+        pybind11::arg("psi_mod") = c10::optional<torch::Tensor>{});
   m.def("lean_debug_ifft", &lean_debug_ifft,
         "Test entry: unnormalized inverse DFT (N=64, 128 or 256) of complex64 (B, N) rows via "
         "the generated register-resident transforms",

@@ -298,7 +298,7 @@ def test_cuda_fused_eager_and_graph_match_reference(synthetic_result, precision)
         ctx, result, spec, store, space, batch=BatchShape(4, 4), use_cuda_graph=False
     )
     assert plan_e.fused and plan_e.memory.loop == "eager"
-    assert ctx.loops[plan_e.signature].graph is None
+    assert ctx.loops[(plan_e.signature, False)].graph is None
     ref = _reference(result, spec, features, plan_e.hyps, 128)
     _assert_matches(eager, ref, plan_e.hyps, **tol)
 
@@ -306,7 +306,7 @@ def test_cuda_fused_eager_and_graph_match_reference(synthetic_result, precision)
         ctx, result, spec, store, space, batch=BatchShape(4, 4), use_cuda_graph=True
     )
     assert plan_g.memory.loop == "graph"
-    assert ctx.loops[plan_g.signature].graph is not None
+    assert ctx.loops[(plan_g.signature, False)].graph is not None
     torch.testing.assert_close(graphed.mip, eager.mip, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(graphed.mean, eager.mean, rtol=1e-5, atol=1e-5)
     assert torch.equal(graphed.best_virtual, eager.best_virtual)

@@ -585,6 +585,85 @@ def _padded_bins(
     )
 
 
+def angle_harmonics(
+    shape: tuple[int, int],
+    n_harmonics: int,
+    device: torch.device | str | None,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""``cos(2 j phi)``, ``sin(2 j phi)``: ``(J + 1, h, w // 2 + 1)`` on an rfft grid.
+
+    ``phi = atan2(k_y, k_x)`` is a frequency's direction, ``j = 0 .. n_harmonics``. Even
+    harmonics only: a power spectrum is centrosymmetric (``phi -> phi + pi``), so the
+    rfft half plane with :class:`RadialBins`' Hermitian weights stands for the full one.
+    """
+    h, w = int(shape[0]), int(shape[1])
+    ky = torch.fft.fftfreq(h, device=device, dtype=torch.float64)
+    kx = torch.fft.rfftfreq(w, device=device, dtype=torch.float64)
+    phi = torch.atan2(ky[:, None], kx[None, :])
+    j = torch.arange(n_harmonics + 1, device=device, dtype=torch.float64)[:, None, None]
+    return torch.cos(2 * j * phi).to(dtype), torch.sin(2 * j * phi).to(dtype)
+
+
+@torch.no_grad()
+def reconstruction_power_harmonics(
+    reconstructor: Reconstructor,
+    rectangles: Sequence[Rectangle],
+    *,
+    pad: int = 2,
+    n_harmonics: int = 4,
+    batch: int = 64,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    r"""``(J + 1, N, F)`` complex128 CPU angular harmonics of every row's kept power.
+
+    ``t_jnF = sum_{k in ring F} |m~_n(k)|^2 e^{-2 i j phi_k}`` on the error table's
+    padded grid and bins (so ``t_0`` is the table's ``reconstruction_autocorr``),
+    ``m~_n`` the reconstruction of template row ``n`` from the kept ``rectangles``.
+    The ring power ignores how a row's power is spread over directions; ``t_j``
+    (``j >= 1``) carries it, so a noise or CTF that is not isotropic gives each
+    in-plane rotation its own noise variance
+    (:func:`panther_em.search.normalization.psi_variance`).
+    """
+    result = reconstructor.result.to_dense()
+    if result.num_volumes != 1:
+        raise NotImplementedError("one volume per decomposition is supported")
+    device = reconstructor.device
+    box = reconstructor.box_shape
+    rects = as_rectangles(rectangles)
+    _, bins = _padded_bins(box, pad, device, dtype)
+    n_rows = result.num_fourier_filters * result.num_orientations
+
+    k_stop = max(k0 + ke for k0, _, ke, _ in rects)
+    e_stop = max(m0 + me for _, m0, _, me in rects)
+    mask = torch.zeros((k_stop, e_stop))
+    for k0, m0, ke, me in rects:
+        mask[k0 : k0 + ke, m0 : m0 + me] = 1.0
+    s = torch.as_tensor(np.asarray(result.S)[:k_stop, :e_stop]) * mask
+    vh = torch.as_tensor(np.asarray(result.Vh)[:k_stop, :e_stop])
+    weighted_vh = (s[..., None] * vh).to(device, torch.complex64)
+    u = torch.as_tensor(np.asarray(result.U)).reshape(n_rows, *result.U.shape[3:])
+    u = u[:, :k_stop, :e_stop]
+
+    cos_j, sin_j = angle_harmonics(bins.shape, n_harmonics, device, dtype)
+    out = torch.empty((n_harmonics + 1, n_rows, bins.n_bins), dtype=torch.complex128)
+    for r0 in range(0, n_rows, batch):
+        rows = slice(r0, min(r0 + batch, n_rows))
+        polar = reconstruct_polar(
+            u[rows].to(device, torch.complex64),
+            weighted_vh,
+            result.num_angular_components,
+        )
+        reconstruction = reconstructor.to_cartesian(polar)
+        spectrum = torch.fft.rfft2(reconstruction.to(dtype), s=bins.shape)
+        power = spectrum.real.square() + spectrum.imag.square()
+        for j in range(n_harmonics + 1):
+            re = bins(power * cos_j[j]).to(torch.float64)
+            im = bins(power * sin_j[j]).to(torch.float64)
+            out[j, rows] = torch.complex(re, -im).cpu()
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Noise-model tables
 # --------------------------------------------------------------------------- #
