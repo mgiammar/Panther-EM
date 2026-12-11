@@ -20,10 +20,62 @@ def frequency_axis(
     return torch.linspace(0.0, CORNER_FREQ, num_freq_bins, device=device)
 
 
+def edge_taper_window(
+    shape: tuple[int, int],
+    edge_taper: float,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Separable cosine roll-off over the outer ``edge_taper`` of each side.
+
+    A Tukey window: 1 in the interior, falling to 0 over ``round(edge_taper * n)``
+    samples at each end of each axis.
+
+    Parameters
+    ----------
+    shape : tuple[int, int]
+        ``(H, W)``.
+    edge_taper : float
+        Width of the roll-off at each edge as a fraction of the axis, in ``[0, 0.5]``.
+    device : torch.device or str, optional
+        Where the window is returned.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(H, W)`` float32 window.
+    """
+    if not 0.0 <= edge_taper <= 0.5:
+        raise ValueError("edge_taper must lie in [0, 0.5]")
+
+    axes = []
+    for n in shape:
+        w = torch.ones(n, dtype=torch.float32, device=device)
+        width = round(edge_taper * n)
+        if width > 0:
+            t = (torch.arange(width, dtype=torch.float32, device=device) + 0.5) / width
+            ramp = 0.5 * (1.0 - torch.cos(torch.pi * t))
+            w[:width] = ramp
+            w[n - width :] = torch.minimum(w[n - width :], ramp.flip(0))
+        axes.append(w)
+
+    return axes[0][:, None] * axes[1][None, :]
+
+
 def amplitude_spectrum_1d(
-    image: torch.Tensor, *, num_freq_bins: int | None = None
+    image: torch.Tensor,
+    *,
+    num_freq_bins: int | None = None,
+    edge_taper: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """RMS amplitude spectrum of a real image.
+
+    The DFT treats the image as periodic, so any step between opposite edges (an
+    intensity gradient or a feature cut by the border) adds a streak along the
+    ``kx = 0`` and ``ky = 0`` axes whose power falls off only as ``1 / k^2``. On
+    micrographs with such gradients it can dominate the lowest bins and make their
+    whitening far too strong. ``edge_taper > 0`` rolls the mean-subtracted image off to
+    zero at its edges first (:func:`edge_taper_window`) and divides the spectrum by the
+    window's RMS, so a stationary image keeps its level.
 
     Parameters
     ----------
@@ -31,6 +83,9 @@ def amplitude_spectrum_1d(
         ``(H, W)`` real image.
     num_freq_bins : int, optional
         Bins of the axis; defaults to ``calculate_num_freq_bins`` of the shape.
+    edge_taper : float, optional
+        Roll-off width at each edge as a fraction of the axis, in ``[0, 0.5]``.
+        Defaults to 0 (no taper).
 
     Returns
     -------
@@ -42,17 +97,27 @@ def amplitude_spectrum_1d(
             f"image must be a real (H, W) tensor, got {tuple(image.shape)}"
         )
 
+    if not 0.0 <= edge_taper <= 0.5:
+        raise ValueError("edge_taper must lie in [0, 0.5]")
+
     shape = (int(image.shape[0]), int(image.shape[1]))
 
     if num_freq_bins is None:
         num_freq_bins = calculate_num_freq_bins(shape)
 
+    x = image.to(torch.float32)
+    rms = 1.0
+    if edge_taper > 0.0:
+        window = edge_taper_window(shape, edge_taper, device=x.device)
+        x = (x - x.mean()) * window
+        rms = float(window.square().mean().sqrt())
+
     # a CUDA rfft2 result is not contiguous; power_spectral_density flattens with view
-    dft = torch.fft.rfft2(image.to(torch.float32)).contiguous()
+    dft = torch.fft.rfft2(x).contiguous()
     dft[0, 0] = 0.0
     spectrum = power_spectral_density(dft, rfft=True, num_freq_bins=num_freq_bins)
 
-    return frequency_axis(num_freq_bins, device=spectrum.device), spectrum
+    return frequency_axis(num_freq_bins, device=spectrum.device), spectrum / rms
 
 
 def whitening_curve(

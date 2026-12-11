@@ -25,6 +25,10 @@ class WhiteningConfig(ProgramConfig):
         The template band's cutoff and falloff, cycles per pixel.
     max_freq : float
         Highest frequency of the spectra, cycles per pixel. Default 0.5.
+    edge_taper : float
+        Roll the micrographs off to zero over this fraction of each axis at each edge
+        before measuring their spectra, so the step between opposite edges does not
+        inflate the lowest bins. Default 0.05; 0 measures the untapered micrographs.
     device : str
         Where the spectra are computed. Default ``"cpu"``.
     """
@@ -36,6 +40,7 @@ class WhiteningConfig(ProgramConfig):
     band_cutoff: float
     band_falloff: float = 0.0
     max_freq: float = 0.5
+    edge_taper: float = Field(default=0.05, ge=0.0, le=0.5)
     device: str = "cpu"
 
     @field_validator("micrographs")
@@ -54,6 +59,7 @@ def run(config: WhiteningConfig) -> WhiteningFilter:
         band_cutoff=config.band_cutoff,
         band_falloff=config.band_falloff,
         max_freq=config.max_freq,
+        edge_taper=config.edge_taper,
     )
     save_output(whitening.save, config.output, config)
     return whitening

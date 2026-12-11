@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -47,7 +48,11 @@ def test_single_micrograph_filter_is_torch_fourier_filters():
     # a large mean: whitening_filter keeps the DC term (1 / huge ~ 0), we zero it
     x = colored(SHAPE, 3) + 1.0e4
     single = WhiteningFilter.from_images(
-        [("x", x)], band_cutoff=BAND[0], band_falloff=BAND[1], max_freq=0.5
+        [("x", x)],
+        band_cutoff=BAND[0],
+        band_falloff=BAND[1],
+        max_freq=0.5,
+        edge_taper=0.0,  # torch_fourier_filter measures the untapered image
     )
     n_bins = calculate_num_freq_bins(SHAPE)
     reference = whitening_filter(
@@ -154,6 +159,8 @@ def test_round_trip_and_validation(whitening, tmp_path):
         {"band_cutoff": 0.8},
         {"band_falloff": -0.1},
         {"max_freq": 0.0},
+        {"edge_taper": -0.1},
+        {"edge_taper": 0.6},
     ):
         fields = {
             "frequencies": f,
@@ -164,6 +171,29 @@ def test_round_trip_and_validation(whitening, tmp_path):
         }
         with pytest.raises(ValueError):
             WhiteningFilter(**{**fields, **bad})
+
+
+def test_edge_taper_is_recorded_and_used_by_the_image_check(tmp_path):
+    """The taper is part of the filter: saved, loaded (0 for older files) and applied
+    when a micrograph is checked against its spectrum."""
+    ramp = 3.0 * torch.linspace(-1, 1, SHAPE[0])[:, None] * torch.ones(1, SHAPE[1])
+    images = [(name, image + ramp) for name, image in micrographs()]
+    plain = WhiteningFilter.from_images(images, band_cutoff=BAND[0], edge_taper=0.0)
+    tapered = WhiteningFilter.from_images(images, band_cutoff=BAND[0], edge_taper=0.1)
+    assert (plain.edge_taper, tapered.edge_taper) == (0.0, 0.1)
+    assert not torch.allclose(plain.spectra, tapered.spectra, rtol=0.05)
+    tapered.check_image("m1", images[1][1])
+    plain.check_image("m1", images[1][1])
+
+    path = tmp_path / "tapered.h5"
+    tapered.save(path)
+    back = WhiteningFilter.load(path)
+    assert back.edge_taper == 0.1
+    back.check_image("m1", images[1][1])
+
+    with h5py.File(path, "a") as f:  # a file written before the taper existed
+        del f.attrs["edge_taper"]
+    assert WhiteningFilter.load(path).edge_taper == 0.0
 
 
 def test_shared_grids_are_built_once_and_safe_to_modify(monkeypatch):
