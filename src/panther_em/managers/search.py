@@ -7,16 +7,22 @@ loaded from the cache) and searched, and the
 ``output_dir/<name>_result.h5``, which also holds Leopard-EM's match-template maps
 (:func:`~.leopard.write_match_template_maps`: the file is a Leopard-EM result too). A
 micrograph whose result exists is skipped, so an interrupted run resumes where it
-stopped. ``search_summary.json`` collects each
-micrograph's label counts.
+stopped. A micrograph's ``mask`` restricts the search to the positions whose box
+center it covers (one whose mask leaves none is not searched). Results are written
+on a background thread while the next micrograph is searched (``pending_writes``),
+and the next micrographs can be read on another (``prefetch``).
+``search_summary.json`` collects each micrograph's label counts.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import torch
 from pydantic import Field, model_validator
@@ -29,6 +35,7 @@ from panther_em.managers._common import (
     Model,
     ProgramConfig,
     Rectangle,
+    read_mask,
     read_micrograph,
     save_output,
 )
@@ -39,6 +46,7 @@ from panther_em.search import (
     Micrograph,
     PixelLabel,
     Searcher,
+    SearchImages,
     SearchResult,
     Stage,
     Template,
@@ -47,6 +55,8 @@ from panther_em.search import (
     zscore_threshold,
 )
 from panther_em.search.correlation.contraction import BatchShape
+from panther_em.search.images import SearchGeometry
+from panther_em.search.normalization import normalize
 
 
 class Optics(Model):
@@ -60,13 +70,14 @@ class Optics(Model):
 
 
 class MicrographEntry(Model):
-    """One micrograph: its MRC file and fitted CTF (defocus in Angstroms)."""
+    """One micrograph: its MRC file, fitted CTF (defocus in Angstroms) and mask."""
 
     path: Path
     name: str | None = None  # default: the file stem (the whitening filter's name)
     defocus_u: float
     defocus_v: float
     astigmatism_angle: float = 0.0  # degrees
+    mask: Path | None = None
 
     @property
     def key(self) -> str:
@@ -87,8 +98,9 @@ class DecisionSpec(Model):
     """A stage's :class:`~panther_em.search.Decision`.
 
     ``threshold="auto"`` is :func:`~panther_em.search.zscore_threshold` of the
-    micrograph's positions and the stage's hypotheses (one expected false detection
-    per micrograph). ``calibration`` adds the threshold test on the stage's table.
+    micrograph's searched positions (those its mask leaves) and the stage's
+    hypotheses (one expected false detection per micrograph). ``calibration`` adds
+    the threshold test on the stage's table.
     """
 
     threshold: float | Literal["auto"] = "auto"
@@ -98,9 +110,14 @@ class DecisionSpec(Model):
 
 
 class StageSpec(Model):
-    """A :class:`~panther_em.search.Stage` (see :meth:`Stage.create`)."""
+    """A :class:`~panther_em.search.Stage` (see :meth:`Stage.create`).
 
-    rectangles: list[Rectangle] = Field(min_length=1)
+    ``rectangles="auto"`` takes the rectangles the stage's ``table`` was built for
+    (recorded in the table file; ``calibrate``'s error target picks them per
+    template, see :class:`~.calibrate.TableTarget`).
+    """
+
+    rectangles: Annotated[list[Rectangle], Field(min_length=1)] | Literal["auto"]
     table: str | None = None  # the ``tables`` tag of the threshold test
     precision: Precision = "fp32"
     n_psi: int = Field(default=256, ge=1)
@@ -130,7 +147,8 @@ class SearchConfig(ProgramConfig):
     invert_contrast : bool
         Negate each micrograph (when its contrast is opposite to the template's).
     stages : list of StageSpec
-        The stages in execution order.
+        The stages in execution order. A stage's ``rectangles: auto`` takes its
+        table's rectangles.
     weights_cells : Rectangle, optional
         Template weights kept resident (see :class:`~panther_em.search.Template`).
     execution : dict
@@ -143,13 +161,27 @@ class SearchConfig(ProgramConfig):
     output_dir : Path
         Where results (and cached micrographs) go.
     cache_micrographs : bool
-        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it.
+        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it, which
+        with modeled CTF planes is large. Default False.
     overwrite : bool
         Search (and prepare) again micrographs that already have results.
     keep_stage_results : bool
         Keep each stage's maps in the result files. Default True.
+    pending_writes : int
+        When >=1, the next micrograph is searched while the previous result is written.
+        When 0, results are written before starting the next search. Default 1.
+    prefetch : int
+        Micrographs read ahead on a background thread while the current one is searched.
+        Each holds its image in host memory Default 0 meaning each micrograph is read
+        when its search starts.
     device : str
         Compute device. Default ``"cpu"``.
+    normalization : {"after_ctf", "before_ctf"}
+        When to apply normalization per hypothesis. ``"after_ctf"`` (default) normalizes
+        each ``(plane, template)`` hypothesis to the same noise variance under its CTF
+        plane which matches 2DTM theory mathematically. ``"before_ctf"``: Panther-EM's
+        original behavior, every template projection at unit variance before the CTF,
+        which is incorrect due to spatial-frequency dependent noise variance.
     """
 
     program: ClassVar[str] = "search"
@@ -166,10 +198,13 @@ class SearchConfig(ProgramConfig):
     execution: dict[str, Any] = Field(default_factory=dict)
     noise_table: str | None = None
     output_dir: Path
-    cache_micrographs: bool = True
+    cache_micrographs: bool = False
     overwrite: bool = False
     keep_stage_results: bool = True
+    pending_writes: int = Field(default=1, ge=0)
+    prefetch: int = Field(default=0, ge=0)
     device: str = "cpu"
+    normalization: Literal["after_ctf", "before_ctf"] = "after_ctf"
 
     @model_validator(mode="after")
     def _links(self) -> SearchConfig:
@@ -181,6 +216,8 @@ class SearchConfig(ProgramConfig):
                 raise ValueError(f"stage {i}: unknown table {stage.table!r}")
             if stage.decision.calibration is not None and stage.table is None:
                 raise ValueError(f"stage {i}: a threshold test needs a table")
+            if stage.rectangles == "auto" and stage.table is None:
+                raise ValueError(f"stage {i}: rectangles 'auto' needs a table")
         if self.noise_table is not None and self.noise_table not in self.tables:
             raise ValueError(f"unknown noise_table {self.noise_table!r}")
         return self
@@ -211,6 +248,31 @@ def execution_config(spec: dict[str, Any]) -> ExecutionConfig:
     return ExecutionConfig(**fields, tuning=Tuning(**tuning))
 
 
+@dataclass(frozen=True)
+class _Loaded:
+    """A micrograph's host data: its cached :class:`Micrograph` (CPU) or raw image."""
+
+    entry: MicrographEntry
+    data: Micrograph | torch.Tensor
+    mask: torch.Tensor | None
+
+
+def _read(config: SearchConfig, entry: MicrographEntry) -> _Loaded:
+    """Read ``entry``'s cached micrograph, or its MRC, and its mask (host only)."""
+    cached = config.micrograph_path(entry.key)
+    data: Micrograph | torch.Tensor
+    if config.cache_micrographs and cached.exists() and not config.overwrite:
+        data = Micrograph.load(cached)
+        shape = data.image_shape
+    else:
+        data = read_micrograph(entry.path)
+        if config.invert_contrast:
+            data = -data
+        shape = (int(data.shape[0]), int(data.shape[1]))
+    mask = None if entry.mask is None else read_mask(entry.mask, shape)
+    return _Loaded(entry, data, mask)
+
+
 class _Run:
     """The objects one run builds once: template, tables, searchers by image shape."""
 
@@ -235,12 +297,31 @@ class _Run:
         self.execution = execution_config(config.execution)
         self.offsets = torch.tensor(config.defocus_offsets, dtype=torch.float32)
         self.searchers: dict[tuple[int, int], Searcher] = {}
+        self.normalization_reports: dict[str, dict] = {}
+        # the table whose kept correlation after-CTF normalization equalizes
+        self.normalization_table: PerSpatialFrequencyErrorTable | None = None
+        if config.normalization == "after_ctf":
+            self.normalization_table = self._normalization_table()
 
-    def threshold(self, spec: StageSpec, shape: tuple[int, int]) -> float:
+    def _final_table_tag(self) -> str:
+        """The table of the last stage that has one (the reported z-scores' stage)."""
+        for spec in reversed(self.config.stages):
+            if spec.table is not None:
+                return spec.table
+        return self.config.noise_tag
+
+    def _normalization_table(self) -> PerSpatialFrequencyErrorTable:
+        """The final stage's table, or the noise table when its axis differs."""
+        table = self.tables[self._final_table_tag()]
+        noise_table = self.tables[self.config.noise_tag]
+        if not torch.equal(table.frequencies, noise_table.frequencies):
+            return noise_table
+        return table
+
+    def threshold(self, spec: StageSpec, n_pixels: int) -> float:
+        """The stage's threshold for a micrograph of ``n_pixels`` searched positions."""
         if spec.decision.threshold != "auto":
             return float(spec.decision.threshold)
-        h, w = self.template.reconstructor.box_shape
-        n_pixels = (shape[0] - h + 1) * (shape[1] - w + 1)
         space = self.template.space
         n_hypotheses = (
             len(self.config.defocus_offsets)
@@ -249,6 +330,41 @@ class _Run:
             * spec.n_psi
         )
         return zscore_threshold(n_pixels, n_hypotheses)
+
+    def n_positions(self, shape: tuple[int, int]) -> int:
+        """Search positions of an unmasked micrograph of ``shape``."""
+        h, w = self.template.template_shape
+        return (shape[0] - h + 1) * (shape[1] - w + 1)
+
+    def n_searchable(self, micrograph: Micrograph) -> int:
+        """Search positions of ``micrograph`` under its mask."""
+        if micrograph.mask is None:
+            return self.n_positions(micrograph.image_shape)
+        geometry = SearchGeometry.from_images(
+            SearchImages.single(micrograph.image), self.template.template_shape
+        )
+        return int(geometry.grid_mask(micrograph.mask).sum())
+
+    def thresholds(self, micrograph: Micrograph) -> list[float | None] | None:
+        """Per-stage thresholds of a masked micrograph (``None``: the searcher's)."""
+        if micrograph.mask is None:
+            return None
+        n_pixels = self.n_searchable(micrograph)
+        return [
+            (
+                self.threshold(spec, n_pixels)
+                if spec.decision.threshold == "auto"
+                else None
+            )
+            for spec in self.config.stages
+        ]
+
+    def rectangles(self, spec: StageSpec) -> list[Rectangle]:
+        """The stage's rectangles: its own, or (``"auto"``) its table's."""
+        if spec.rectangles != "auto":
+            return spec.rectangles
+        assert spec.table is not None  # SearchConfig checks
+        return list(self.tables[spec.table].rectangles)
 
     def searcher(self, shape: tuple[int, int]) -> Searcher:
         """The searcher of micrographs of ``shape`` (thresholds depend on it)."""
@@ -264,14 +380,14 @@ class _Run:
                     )
                 stages.append(
                     Stage.create(
-                        spec.rectangles,
+                        self.rectangles(spec),
                         precision=spec.precision,
                         n_psi=spec.n_psi,
                         orientations=spec.orientations,
                         planes=spec.planes,
                         local_rings=spec.local_rings,
                         decision=Decision(
-                            self.threshold(spec, shape),
+                            self.threshold(spec, self.n_positions(shape)),
                             test,
                             accept=d.accept,
                             absorb_radius=d.absorb_radius,
@@ -289,15 +405,24 @@ class _Run:
             )
         return self.searchers[shape]
 
-    def micrograph(self, entry: MicrographEntry) -> Micrograph:
-        """The prepared micrograph of ``entry`` (from the cache when allowed)."""
-        config, name = self.config, entry.key
-        cached = config.micrograph_path(name)
-        if config.cache_micrographs and cached.exists() and not config.overwrite:
-            return Micrograph.load(cached, self.device)
-        raw = read_micrograph(entry.path, self.device)
-        if config.invert_contrast:
-            raw = -raw
+    def prepare(self, loaded: _Loaded) -> Micrograph:
+        """The searched micrograph of a :func:`_read` (device work and the cache)."""
+        micrograph = self._prepare_unscaled(loaded)
+
+        if self.normalization_table is not None:
+            micrograph, report = normalize(micrograph, self.normalization_table)
+            self.normalization_reports[loaded.entry.key] = report
+
+        return micrograph
+
+    def _prepare_unscaled(self, loaded: _Loaded) -> Micrograph:
+        """The micrograph without hypothesis factors (cached when allowed)."""
+        config, entry = self.config, loaded.entry
+
+        if isinstance(loaded.data, Micrograph):
+            return loaded.data.to(self.device).with_mask(loaded.mask)
+
+        raw = loaded.data.to(self.device)
         optics = config.optics
         mean = (entry.defocus_u + entry.defocus_v) / 2
         ctf = ctf_planes(
@@ -314,15 +439,27 @@ class _Run:
         )
         micrograph = Micrograph.prepare(
             raw,
-            name,
+            entry.key,
             self.whitening,
             ctf,
             self.tables[config.noise_tag],
             pixel_size=optics.pixel_size,
+            mask=loaded.mask,
         )
+
         if config.cache_micrographs:
-            save_output(micrograph.save, cached, config, micrograph=name)
+            save_output(
+                micrograph.save,
+                config.micrograph_path(entry.key),
+                config,
+                micrograph=entry.key,
+            )
+
         return micrograph
+
+    def micrograph(self, entry: MicrographEntry) -> Micrograph:
+        """The prepared micrograph of ``entry`` (from the cache when allowed)."""
+        return self.prepare(_read(self.config, entry))
 
     def release(self) -> None:
         for searcher in self.searchers.values():
@@ -335,16 +472,18 @@ def _label_counts(labels: torch.Tensor) -> dict[str, int]:
     return {lab.name: int((labels == int(lab)).sum()) for lab in PixelLabel}
 
 
-def _summary(result: SearchResult, timing: dict[str, float]) -> dict:
+def _summary(
+    result: SearchResult, timing: dict[str, float], mask: Path | None = None
+) -> dict:
     """Labels and wall-clock seconds of one micrograph.
 
-    ``timing`` holds the manager's steps (``prepare_s``: load, CTF and whitening, or
-    the micrograph cache; ``search_s``; ``save_result_s``; ``leopard_maps_s``); each
-    stage adds its own ``featurize_s``, ``execute_s`` (correlation) and ``other_s``
-    (planning, seeding, ledger write and decision).
+    ``mask`` is the micrograph's mask file and ``n_searchable`` the positions it
+    leaves (every position without a mask); ``final`` counts the rest ``MASKED``.
     """
     return {
-        "elapsed_s": sum(timing.values()),
+        "mask": None if mask is None else str(mask),
+        "n_searchable": int((result.label != int(PixelLabel.MASKED)).sum()),
+        "elapsed_s": sum(v for k, v in timing.items() if k != "read_wait_s"),
         **timing,
         "thresholds": [
             None if s.decision is None else float(s.decision.threshold)
@@ -366,6 +505,29 @@ def _summary(result: SearchResult, timing: dict[str, float]) -> dict:
     }
 
 
+def _write(
+    config: SearchConfig,
+    name: str,
+    path: Path,
+    result: SearchResult,
+    maps: dict[str, torch.Tensor],
+    timing: dict[str, float],
+    mask: Path | None = None,
+) -> tuple[str, Path, dict]:
+    """Write ``result`` and its Leopard-EM ``maps`` to ``path`` (writer thread)."""
+
+    def save(file: Path) -> None:
+        t0 = time.perf_counter()
+        result.save(file)
+        t1 = time.perf_counter()
+        leopard.write_match_template_maps(file, result, maps)
+        timing["save_result_s"] = t1 - t0
+        timing["leopard_maps_s"] = time.perf_counter() - t1
+
+    save_output(save, path, config, micrograph=name)
+    return name, path, _summary(result, timing, mask)
+
+
 def run(config: SearchConfig) -> dict[str, Path]:
     """Search every micrograph without a result; returns each micrograph's result."""
     out = Path(config.output_dir)
@@ -373,40 +535,89 @@ def run(config: SearchConfig) -> dict[str, Path]:
     summary_path = out / "search_summary.json"
     summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
     done = {}
+    todo = []
+    for entry in config.micrographs:
+        path = config.result_path(entry.key)
+        if path.exists() and not config.overwrite:
+            done[entry.key] = path
+        else:
+            todo.append(entry)
     state = None
-    try:
-        for entry in config.micrographs:
-            name, path = entry.key, config.result_path(entry.key)
-            if path.exists() and not config.overwrite:
-                done[name] = path
-                continue
-            state = state or _Run(config)
-            timing: dict[str, float] = {}
-            t0 = time.perf_counter()
-            micrograph = state.micrograph(entry)
-            shape = (int(micrograph.image.shape[-2]), int(micrograph.image.shape[-1]))
-            t1 = time.perf_counter()
-            result = state.searcher(shape).run(micrograph)
-            timing["prepare_s"] = t1 - t0
-            timing["search_s"] = time.perf_counter() - t1
+    reads: dict[int, Future[tuple[_Loaded, float]]] = {}
+    pending: deque[Future[tuple[str, Path, dict]]] = deque()
 
-            def save(
-                file: Path,
-                result: SearchResult = result,
-                timing: dict[str, float] = timing,
-            ) -> None:
+    def timed_read(entry: MicrographEntry) -> tuple[_Loaded, float]:
+        t = time.perf_counter()
+        loaded = _read(config, entry)
+        return loaded, time.perf_counter() - t
+
+    def finish(write: Future[tuple[str, Path, dict]]) -> None:
+        name, path, record = write.result()
+        done[name] = path
+        if state is not None and name in state.normalization_reports:
+            record["normalization"] = state.normalization_reports[name]
+        summary[name] = record
+        summary_path.write_text(json.dumps(summary, indent=1))
+
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="writer") as writer,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="reader") as reader,
+    ):
+
+        def read_ahead(start: int) -> None:
+            """Read ``todo[start : start + prefetch]`` on the reader thread."""
+            for j in range(start, min(start + config.prefetch, len(todo))):
+                if j not in reads:
+                    reads[j] = reader.submit(timed_read, todo[j])
+
+        try:
+            read_ahead(0)  # the first reads overlap building the template and tables
+            for i, entry in enumerate(todo):
+                name, path = entry.key, config.result_path(entry.key)
+                state = state or _Run(config)
+                timing: dict[str, float] = {}
                 t0 = time.perf_counter()
-                result.save(file)
+                read = reads.pop(i, None)
+                loaded, timing["read_s"] = (
+                    timed_read(entry) if read is None else read.result()
+                )
+                read_ahead(i + 1)  # read while this micrograph is searched
                 t1 = time.perf_counter()
-                leopard.write_match_template_maps(file, result)
-                timing["save_result_s"] = t1 - t0
-                timing["leopard_maps_s"] = time.perf_counter() - t1
-
-            done[name] = save_output(save, path, config, micrograph=name)
-            summary[name] = _summary(result, timing)
-            summary_path.write_text(json.dumps(summary, indent=1))
-            del micrograph, result
-    finally:
-        if state is not None:
-            state.release()
+                micrograph = state.prepare(loaded)
+                del loaded
+                shape = micrograph.image_shape
+                if micrograph.mask is not None and state.n_searchable(micrograph) == 0:
+                    summary[name] = {
+                        "mask": str(entry.mask),
+                        "n_searchable": 0,
+                        "skipped": "the mask leaves no position to search",
+                    }
+                    summary_path.write_text(json.dumps(summary, indent=1))
+                    continue
+                t2 = time.perf_counter()
+                result = state.searcher(shape).run(
+                    micrograph, thresholds=state.thresholds(micrograph)
+                )
+                t3 = time.perf_counter()
+                maps = leopard.match_template_maps(result)  # on the compute device
+                result = result.to("cpu")
+                timing["read_wait_s"] = t1 - t0
+                timing["prepare_s"] = t2 - t1
+                timing["search_s"] = t3 - t2
+                timing["handoff_s"] = time.perf_counter() - t3
+                pending.append(
+                    writer.submit(
+                        _write, config, name, path, result, maps, timing, entry.mask
+                    )
+                )
+                del micrograph, result, maps
+                while len(pending) > config.pending_writes:
+                    finish(pending.popleft())
+        finally:
+            for read in reads.values():
+                read.cancel()
+            if state is not None:
+                state.release()
+            while pending:
+                finish(pending.popleft())
     return done
