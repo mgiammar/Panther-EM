@@ -22,6 +22,7 @@ def ctf_planes(
     spherical_aberration: float = 2.7,
     amplitude_contrast: float = 0.07,
     phase_shift: float = 0.0,
+    transform_matrix: torch.Tensor | None = None,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """``(D, H, W // 2 + 1)`` float32 CTFs of an ``(H, W)`` image, one per defocus.
@@ -51,6 +52,11 @@ def ctf_planes(
         Fraction in ``[0, 1]``.
     phase_shift : float
         Degrees.
+    transform_matrix : torch.Tensor, optional
+        torch-ctf's ``(2, 2)`` real-space ``transform_matrix``: the CTF is evaluated
+        at ``transform_matrix^-T k``. A micrograph resampled into a magnification
+        matrix's search frame takes
+        :attr:`~panther_em.filters.optics.OpticsCorrection.ctf_transform`.
     device : torch.device or str, optional
         Where the planes are built. Default CPU.
     """
@@ -69,6 +75,11 @@ def ctf_planes(
         image_shape=(int(shape[0]), int(shape[1])),
         rfft=True,
         fftshift=False,
+        transform_matrix=(
+            None
+            if transform_matrix is None
+            else torch.as_tensor(transform_matrix, dtype=torch.float32, device=device)
+        ),
     )
     h, w = shape
     return ctf.reshape(values.numel(), h, w // 2 + 1).to(torch.float32)
