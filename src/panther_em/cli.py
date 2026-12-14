@@ -7,6 +7,9 @@
     panther-em calibrate calibrate.yaml
     panther-em search search.yaml
     panther-em export export.yaml
+    panther-em mates mates.yaml
+    panther-em null null.yaml
+    panther-em symmetry symmetry.yaml
 
 ``panther-em <program> --example`` prints a config with every field (defaults
 filled, required ones marked) to start from.
@@ -25,7 +28,10 @@ from panther_em.managers import (
     calibrate,
     decompose,
     export,
+    mates,
+    null,
     search,
+    symmetry,
     whitening,
 )
 
@@ -40,6 +46,9 @@ PROGRAMS: dict[str, tuple[ModuleType, type[ProgramConfig]]] = {
     "calibrate": (calibrate, calibrate.CalibrateConfig),
     "search": (search, search.SearchConfig),
     "export": (export, export.ExportConfig),
+    "mates": (mates, mates.MatesConfig),
+    "null": (null, null.NullConfig),
+    "symmetry": (symmetry, symmetry.SymmetryConfig),
 }
 
 

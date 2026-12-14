@@ -5,9 +5,12 @@ A template's out-of-plane orientations are HEALPix pixel centers in NESTED order
 coarser sampling level is a stride over the ids (:func:`healpix_level_ids`). The
 in-plane angle ``psi`` is sampled uniformly (:func:`psi_degrees`).
 
-* :func:`healpix_orientations` -- ``(phi, theta)`` of every pixel at ``nside``.
+* :func:`healpix_orientations` -- ``(phi, theta)`` of every pixel at ``nside`` (or of
+  a point group's asymmetric unit, :mod:`panther_em.symmetry`).
 * :func:`healpix_ipix` -- recognize arbitrary orientations as HEALPix pixel centers.
 * :func:`healpix_level_ids` -- the orientations of a coarser sampling level.
+* :func:`level_rows` -- the orientation standing for each pixel of a sampling level
+  (through the symmetry for pixels outside an asymmetric unit).
 * :func:`ring_neighborhoods` -- each pixel's neighbors out to a number of rings.
 * :func:`psi_degrees` -- uniform in-plane angles.
 """
@@ -21,10 +24,13 @@ import torch
 # PEP 810: make this a `lazy import` once requires-python >= 3.15 (~0.4 s import).
 from torch_so3.hierarchical_s2_grid import HierarchicalS2Grid
 
+from panther_em.symmetry import PointGroup, asymmetric_unit, pixel_mates
+
 __all__ = [
     "healpix_ipix",
     "healpix_level_ids",
     "healpix_orientations",
+    "level_rows",
     "psi_degrees",
     "ring_neighborhoods",
 ]
@@ -35,14 +41,19 @@ def psi_degrees(n_psi: int, device: torch.device | str = "cpu") -> torch.Tensor:
     return 360.0 * torch.arange(n_psi, device=device, dtype=torch.float32) / n_psi
 
 
-def healpix_orientations(nside: int) -> tuple[np.ndarray, np.ndarray]:
-    """``(phi_deg, theta_deg)`` of every HEALPix pixel at ``nside``, NESTED order.
+def healpix_orientations(
+    nside: int, symmetry: str | PointGroup | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(phi_deg, theta_deg)`` of the HEALPix pixels at ``nside``, NESTED order.
 
-    Float32, in the argument order of ``PolarProjectionDecomposer``; orientation
-    index == NESTED pixel id, which is what :func:`healpix_level_ids` relies on.
+    Float32, in the argument order of ``PolarProjectionDecomposer``. Every pixel
+    (orientation index == NESTED pixel id) by default; with a ``symmetry``
+    (``"C2"``, ``"D3"``, ...), only the pixels of its asymmetric unit
+    (:func:`~panther_em.symmetry.asymmetric_unit`), in ascending pixel id.
     """
     theta, phi = HierarchicalS2Grid(nside, 1).get_level_orientations(0)
-    return phi.astype(np.float32), theta.astype(np.float32)
+    ids = asymmetric_unit(nside, symmetry)
+    return phi[ids].astype(np.float32), theta[ids].astype(np.float32)
 
 
 def _unit_vectors(theta_deg: np.ndarray, phi_deg: np.ndarray) -> np.ndarray:
@@ -100,13 +111,67 @@ def healpix_ipix(
     return None
 
 
-def healpix_level_ids(ipix: np.ndarray, level: int) -> torch.Tensor:
-    """Orientation ids forming a sampling ``level`` HEALPix levels coarser."""
+def _representatives(ipix: np.ndarray, level: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(cells, rows)``: the coarser pixels holding an orientation, and their rows.
+
+    Each cell's row is its orientation with the smallest pixel id (its first NESTED
+    child on a whole grid).
+    """
     if level < 0:
         raise ValueError("level must be >= 0")
     ipix = np.asarray(ipix, dtype=np.int64)
-    keep = np.nonzero(ipix % (4**level) == 0)[0]
-    return torch.from_numpy(keep.astype(np.int64))
+    order = np.argsort(ipix, kind="stable")
+    cells, first = np.unique(ipix[order] >> (2 * int(level)), return_index=True)
+    return cells, order[first]
+
+
+def healpix_level_ids(ipix: np.ndarray, level: int) -> torch.Tensor:
+    """Orientation ids forming a sampling ``level`` HEALPix levels coarser.
+
+    One orientation per coarser pixel that holds any: the one with the smallest
+    pixel id (on a whole grid, the coarser pixel's first NESTED child). Sorted.
+    """
+    _, rows = _representatives(ipix, level)
+    return torch.from_numpy(np.sort(rows).astype(np.int64))
+
+
+def level_rows(
+    nside: int,
+    ipix: np.ndarray,
+    level: int,
+    symmetry: str | PointGroup | None = None,
+) -> np.ndarray:
+    """The orientation row standing for every pixel of a sampling level.
+
+    Parameters
+    ----------
+    nside : int
+        The template's HEALPix grid.
+    ipix : numpy.ndarray
+        Its orientations' NESTED pixel ids (:func:`healpix_ipix`).
+    level : int
+        Sampling level (``nside >> level`` pixels a side of a base pixel).
+    symmetry : str or PointGroup, optional
+        The template's point group. A level pixel without an orientation stands for
+        its symmetry mate's (:func:`~panther_em.symmetry.pixel_mates`); without a
+        symmetry it has none.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(12 (nside >> level)^2,)`` int64: the :func:`healpix_level_ids` row of each
+        level pixel, or ``-1``.
+    """
+    nside_l = int(nside) >> int(level)
+    if nside_l < 1 or nside_l << int(level) != int(nside):
+        raise ValueError(f"level {level} is beyond the nside-{nside} grid")
+    cells, rows = _representatives(ipix, level)
+    out = np.full(12 * nside_l**2, -1, dtype=np.int64)
+    out[cells] = rows
+    mates = pixel_mates(nside_l, cells, symmetry)
+    has = mates >= 0
+    out[has] = out[mates[has]]
+    return out
 
 
 def unique_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
