@@ -138,6 +138,7 @@ from panther_em.search.decision import Decision, PixelLabel
 from panther_em.search.hypotheses import HypothesisSpace
 from panther_em.search.images import SearchImages
 from panther_em.search.micrograph import Micrograph
+from panther_em.search.planes import PlaneImages
 from panther_em.search.results import SearchResult, StageResult
 from panther_em.search.searcher import Searcher, SearchSession
 from panther_em.search.stage import Stage
@@ -157,6 +158,7 @@ __all__ = [
     "Micrograph",
     "NoiseScales",
     "PixelLabel",
+    "PlaneImages",
     "Precision",
     "SearchImages",
     "SearchResult",

@@ -15,13 +15,20 @@ standard deviation, which brings them near Leopard-EM's unit-noise scale (see
 :mod:`~.leopard`), as its refinement's pose selection and ``refined_scaled_mip`` need.
 The ``panther_*`` columns are kept in the stack but not in Leopard-EM's refinement
 output.
+
+A micrograph searched on plane images (:mod:`~panther_em.search.planes`) still exports
+its ordinary sum as ``micrograph_path``: that is the image the CTF, the whitening and
+every other table refer to, and one path per micrograph is what groups the particles.
+The image each particle was found on is in one more column, ``panther_plane_image``.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import ClassVar
 
+import numpy as np
 import pandas as pd
 from leopard_em.pydantic_models.data_structures.particle_stack import (
     ParticleStackHDF5,
@@ -38,6 +45,9 @@ from panther_em.managers._common import (
 from panther_em.managers.decompose import DecomposeConfig
 from panther_em.managers.search import SearchConfig
 from panther_em.search import SearchResult
+
+PLANE_IMAGE_COLUMN = "panther_plane_image"
+"""The plane image a particle was found on; present when a search used any."""
 
 
 class ExportConfig(ProgramConfig):
@@ -92,6 +102,12 @@ def table(path: Path, radius: float) -> tuple[pd.DataFrame, tuple[int, int]]:
         },
         radius=radius,
     )
+    files = read_attr(path, "plane_images")
+    if files is not None:
+        offsets = np.asarray(search.defocus_offsets, dtype=float)
+        found = rows["relative_defocus"].to_numpy(dtype=float)
+        plane = np.abs(found[:, None] - offsets).argmin(1)
+        rows[PLANE_IMAGE_COLUMN] = np.asarray(json.loads(files), dtype=object)[plane]
     h, w = result.geometry.template_shape
     return rows, (int(h), int(w))
 

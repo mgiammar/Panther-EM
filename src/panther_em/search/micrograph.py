@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from panther_em.approximation.errors import PerSpatialFrequencyErrorTable
     from panther_em.filters.whitening import WhiteningFilter
+    from panther_em.search.planes import PlaneImages
 
 # Fraction of the in-band mean noise power the level map's flattening is floored at
 # (keeps near-empty rings from being amplified).
@@ -58,6 +59,59 @@ def disk_mean(values: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass(frozen=True, eq=False)
+class ImagePreparation:
+    """How a micrograph's raw image became its search image.
+
+    Its image filter ``W_avg * C_i^2``, then the mean and standard deviation of the
+    micrograph under that filter. Calling it prepares another raw image of the same
+    micrograph (one sum per defocus plane, :mod:`~.planes`) in exactly the same way and
+    with the same constants, so both stay on one scale.
+
+    Parameters
+    ----------
+    name : str
+        The micrograph's name in ``whitening``.
+    whitening : WhiteningFilter
+        The dataset's whitening.
+    mean, std : torch.Tensor
+        0-D mean and standard deviation of the filtered micrograph.
+    """
+
+    name: str
+    whitening: WhiteningFilter
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    @classmethod
+    def fit(
+        cls, raw: torch.Tensor, name: str, whitening: WhiteningFilter
+    ) -> tuple[ImagePreparation, torch.Tensor]:
+        """The preparation set by the micrograph ``raw``, and its search image."""
+        filtered = cls._filter(raw, name, whitening)
+        prepare = cls(name, whitening, filtered.mean(), filtered.std())
+        return prepare, prepare._normalize(filtered)
+
+    def __call__(self, raw: torch.Tensor) -> torch.Tensor:
+        """``(H, W)`` search image of ``raw``, on its device."""
+        return self._normalize(self._filter(raw, self.name, self.whitening))
+
+    @staticmethod
+    def _filter(
+        raw: torch.Tensor, name: str, whitening: WhiteningFilter
+    ) -> torch.Tensor:
+        shape = (int(raw.shape[0]), int(raw.shape[1]))
+        filtered: torch.Tensor = torch.fft.irfft2(
+            torch.fft.rfft2(raw.to(torch.float32))
+            * whitening.image_filter(name, shape, raw.device),
+            s=shape,
+        )
+        return filtered
+
+    def _normalize(self, filtered: torch.Tensor) -> torch.Tensor:
+        return (filtered - self.mean) / self.std
+
+
+@dataclass(frozen=True, eq=False)
 class Micrograph:
     """One micrograph's search image, CTF planes and noise-model curves.
 
@@ -81,6 +135,12 @@ class Micrograph:
         ``(H, W)`` float32 CPU relative noise level (mean 1).
     pixel_size : float
         Angstrom per pixel, for the B-factor envelope of the signal weight.
+    preparation : ImagePreparation, optional
+        How ``image`` was made, to prepare other images of the micrograph alike. Set by
+        :meth:`prepare`; not saved.
+    planes : PlaneImages, optional
+        A separate image for each defocus plane, searched instead of ``image`` (every
+        other field stays that of ``image``). Not saved.
     """
 
     name: str
@@ -91,6 +151,8 @@ class Micrograph:
     signal: torch.Tensor
     level: torch.Tensor
     pixel_size: float
+    preparation: ImagePreparation | None = None
+    planes: PlaneImages | None = None
 
     def __post_init__(self) -> None:
         """Validate (never coerce); see :meth:`prepare`."""
@@ -144,6 +206,11 @@ class Micrograph:
 
         if not self.pixel_size > 0.0:
             raise ValueError("pixel_size must be positive")
+
+        if self.planes is not None and self.planes.n_planes != n_planes:
+            raise ValueError(
+                f"there are {self.planes.n_planes} plane images for {n_planes} planes"
+            )
 
     @classmethod
     def prepare(
@@ -205,12 +272,7 @@ class Micrograph:
         freq = table.frequencies
 
         # Prepare image with W_avg * C_i^2, then set mean zero, variance one.
-        filtered = torch.fft.irfft2(
-            torch.fft.rfft2(raw.to(torch.float32))
-            * whitening.image_filter(name, shape, device),
-            s=shape,
-        )
-        image = (filtered - filtered.mean()) / filtered.std()
+        preparation, image = ImagePreparation.fit(raw, name, whitening)
         spectrum = torch.fft.rfft2(image)
 
         # full-grid ring means on the table's axis (bins shared by every micrograph)
@@ -232,7 +294,17 @@ class Micrograph:
         image_noise = ring_mean(power) / float(h * w)  # the unfiltered image's curve
         level = _level_map(spectrum, image_noise, freq, table.support, whitening, shape)
 
-        return cls(str(name), image, ctf, freq, noise, signal, level, float(pixel_size))
+        return cls(
+            str(name),
+            image,
+            ctf,
+            freq,
+            noise,
+            signal,
+            level,
+            float(pixel_size),
+            preparation=preparation,
+        )
 
     # -- sizes -----------------------------------------------------------------
 
