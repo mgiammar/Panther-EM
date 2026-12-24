@@ -14,7 +14,7 @@ store is dropped before the next one is allocated.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -107,6 +107,9 @@ class StageRunner:
         Print a progress bar per stage.
     local_bytes : int, optional
         Working-memory budget of one chunk of a local stage's tiles.
+    stretch_stage : int, optional
+        The stage that searches the frame groups of the plane images, each with its own
+        template size (:mod:`~.stretch`), when the images have any.
 
     Attributes
     ----------
@@ -126,6 +129,7 @@ class StageRunner:
         timeline: Timeline | None = None,
         show_progress: bool = False,
         local_bytes: int = 512 * 1024**2,
+        stretch_stage: int | None = None,
     ) -> None:
         self.images = images
         self.geometry = geometry
@@ -135,6 +139,7 @@ class StageRunner:
         self.timeline = timeline or Timeline(device)
         self.show_progress = show_progress
         self.local_bytes = int(local_bytes)
+        self.stretch_stage = stretch_stage
         self.store: FeatureStore | None = None
 
     def release(self) -> None:
@@ -210,6 +215,19 @@ class StageRunner:
         )
         self.timeline.mark("store:allocated")
         image, rows, cols = self.geometry.positions(pixels.index.to("cpu"))
+        stretch = None if self.images.planes is None else self.images.planes.stretch
+        if stretch is not None and plan.index == self.stretch_stage:
+            for i, d in enumerate(step.planes):
+                groups = self.images.filtered_groups(int(d), self.device.device)
+                for rect in stage.rectangles:
+                    featurization = self.featurization(rect, plan.mode)
+                    for chunk in featurization.stretched_chunks(
+                        groups, stretch, rows, cols
+                    ):
+                        store.write(rect, replace(chunk, plane=i))
+            store.check_complete()
+            self.store = store
+            return store
         # the selection is sorted, so each image's positions are one run of columns
         ids, counts = torch.unique_consecutive(image, return_counts=True)
         start = 0

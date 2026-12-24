@@ -20,6 +20,10 @@ scaled, pixel by pixel, to the noise power the ordinary sum has in that same pla
 where ``power`` is the image under the plane's CTF and the templates' rms spectrum,
 squared and averaged over a disk of the particle's size: the local variance a template
 sees.
+
+**Template size.** Optionally each plane also comes in groups of frames that add up to
+its image, each with its own template size (:mod:`~.stretch`). Only a search's last
+stage, whose scores are reported, uses the groups.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ from panther_em.search.micrograph import disk_mean
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from panther_em.search.stretch import TemplateStretch
 
 NOISE_SCALE_LIMITS = (0.8, 1.25)
 """Range of the factor that matches a plane's noise to the ordinary sum's."""
@@ -64,6 +70,13 @@ class PlaneImages:
         does not matter).
     disk : torch.Tensor
         Bool disk of the particle's size (:func:`centered_disk`).
+    stretch : TemplateStretch, optional
+        The template size of each frame group.
+    load_groups : callable, optional
+        With ``stretch``: ``d -> (G, H, W)``, the frame groups that add up to
+        ``load(d)``, prepared alike.
+    group_filter : callable, optional
+        With ``stretch``: ``g -> (H, W // 2 + 1)``, the group's filter ``D_g``.
 
     Attributes
     ----------
@@ -75,6 +88,9 @@ class PlaneImages:
     n_planes: int
     weight: torch.Tensor
     disk: torch.Tensor
+    stretch: TemplateStretch | None = None
+    load_groups: Callable[[int], torch.Tensor] | None = None
+    group_filter: Callable[[int], torch.Tensor] | None = None
     noise_scale: dict[int, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -85,6 +101,9 @@ class PlaneImages:
             raise ValueError("weight must be a real (H, W // 2 + 1) grid")
         if self.disk.dim() != 2 or self.disk.dtype is not torch.bool:
             raise ValueError("disk must be a 2-D bool tensor")
+        grouped = (self.stretch, self.load_groups, self.group_filter)
+        if any(x is None for x in grouped) != all(x is None for x in grouped):
+            raise ValueError("stretch, load_groups and group_filter go together")
 
     def filtered(
         self, d: int, ordinary: torch.Tensor, ctf: torch.Tensor
@@ -100,9 +119,7 @@ class PlaneImages:
         ctf : torch.Tensor
             ``(H, W // 2 + 1)`` rfft filter of the plane.
         """
-        if not 0 <= d < self.n_planes:
-            raise ValueError(f"no image for plane {d}: there are {self.n_planes}")
-        shape = (int(ordinary.shape[0]), int(ordinary.shape[1]))
+        shape = self._check(d, ordinary)
         image = self.load(d).to(ordinary)
         if tuple(image.shape) != shape:
             raise ValueError(
@@ -111,14 +128,55 @@ class PlaneImages:
             )
         spectrum = torch.fft.rfft2(image) * ctf
         del image
+        scale = self._noise_scale(d, spectrum, ordinary, ctf)
+        out: torch.Tensor = torch.fft.irfft2(spectrum, s=shape) * scale
+        return out
+
+    def filtered_groups(
+        self, d: int, ordinary: torch.Tensor, ctf: torch.Tensor
+    ) -> torch.Tensor:
+        """``(G, H, W)`` frame groups of plane ``d``, each under ``ctf`` and ``D_g``.
+
+        All at the noise scale of their sum, the plane's image (:meth:`filtered`).
+        """
+        shape = self._check(d, ordinary)
+        if self.stretch is None or self.load_groups is None:
+            raise ValueError("these plane images have no frame groups")
+        assert self.group_filter is not None  # validated together
+        groups = self.load_groups(d).to(ordinary)
+        if tuple(groups.shape) != (self.stretch.n_groups, *shape):
+            raise ValueError(
+                f"the frame groups of plane {d} are {tuple(groups.shape)}, expected "
+                f"{(self.stretch.n_groups, *shape)}"
+            )
+        total = torch.fft.rfft2(groups.sum(0)) * ctf
+        scale = self._noise_scale(d, total, ordinary, ctf)
+        for g in range(self.stretch.n_groups):
+            filt = ctf * self.group_filter(g).to(ctf.device)
+            groups[g] = torch.fft.irfft2(torch.fft.rfft2(groups[g]) * filt, s=shape)
+        return groups.mul_(scale)
+
+    def _check(self, d: int, ordinary: torch.Tensor) -> tuple[int, int]:
+        if not 0 <= d < self.n_planes:
+            raise ValueError(f"no image for plane {d}: there are {self.n_planes}")
+        return int(ordinary.shape[0]), int(ordinary.shape[1])
+
+    def _noise_scale(
+        self,
+        d: int,
+        spectrum: torch.Tensor,
+        ordinary: torch.Tensor,
+        ctf: torch.Tensor,
+    ) -> torch.Tensor:
+        """``(H, W)`` factor that brings plane ``d`` to the ordinary noise power."""
+        shape = (int(ordinary.shape[0]), int(ordinary.shape[1]))
         reference = self._local_power(torch.fft.rfft2(ordinary) * ctf, shape)
         power = self._local_power(spectrum, shape)
         floor = max(POWER_FLOOR * float(reference.mean()), 1e-30)
         scale = torch.sqrt(reference.clamp_min(floor) / power.clamp_min(floor))
         scale = scale.clamp(*NOISE_SCALE_LIMITS)
         self.noise_scale[d] = float(scale.mean())
-        out: torch.Tensor = torch.fft.irfft2(spectrum, s=shape) * scale
-        return out
+        return scale
 
     def _local_power(
         self, spectrum: torch.Tensor, shape: tuple[int, int]

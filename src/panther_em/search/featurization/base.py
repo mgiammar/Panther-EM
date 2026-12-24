@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from panther_em.approximation.reconstructor import Reconstructor
     from panther_em.decomposition.rectangles import Rectangle
+    from panther_em.search.stretch import TemplateStretch
 
 
 def rectangle_cells(rect: Rectangle) -> torch.Tensor:
@@ -198,6 +199,32 @@ class BaseImageFeaturization(ABC):
         FeatureChunk
             Rectangles that together cover every ``(plane, cell, position)`` once.
         """
+
+    def stretched_chunks(
+        self,
+        groups: torch.Tensor,
+        stretch: TemplateStretch,
+        rows: torch.Tensor,
+        cols: torch.Tensor,
+    ) -> Iterator[FeatureChunk]:
+        """Features of one plane whose frame groups each have their own template size.
+
+        Parameters
+        ----------
+        groups : torch.Tensor
+            ``(G, H, W)`` real images of the plane's frame groups, already filtered
+            (``D_g`` of :mod:`~panther_em.search.stretch` included).
+        stretch : TemplateStretch
+            The template size of each group.
+        rows, cols : torch.Tensor
+            ``(P,)`` int64 top-left box origins.
+
+        Yields
+        ------
+        FeatureChunk
+            As :meth:`chunks` for plane 0: the sum over the groups of their features.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot stretch its template")
 
     def featurize(
         self, planes: torch.Tensor, rows: torch.Tensor, cols: torch.Tensor

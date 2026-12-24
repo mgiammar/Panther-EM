@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from panther_em.approximation.reconstructor import Reconstructor
     from panther_em.decomposition.rectangles import Rectangle
+    from panther_em.search.stretch import TemplateStretch
 
 ContractionName = Literal["adjoint", "planar"]
 
@@ -43,6 +44,7 @@ DEFAULT_PRECISION: Precision = "fp16"
 DEFAULT_BATCH = 1024  # Positions per chunk
 
 ADJOINT_CHUNK = 64  # Boxes per chunk, adjoint contraction (scattered, 2 MiB at 512^2)
+STRETCH_CHUNK = 64  # Positions per chunk with a stretched template (a box per group)
 PLANAR_FRACTION = 0.6
 PLANAR_CHUNK_BYTES = 2**30
 
@@ -314,3 +316,31 @@ class DirectFeaturization(BaseImageFeaturization):
                 yield FeatureChunk(
                     d, cells, slice(start, stop), self.contraction.features(boxes)
                 )
+
+    def stretched_chunks(
+        self,
+        groups: torch.Tensor,
+        stretch: TemplateStretch,
+        rows: torch.Tensor,
+        cols: torch.Tensor,
+    ) -> Iterator[FeatureChunk]:
+        """See :meth:`~.base.BaseImageFeaturization.stretched_chunks`.
+
+        The boxes of a position are resampled and added, then contracted once.
+        """
+        self.validate(groups, rows, cols)
+        n_positions = int(rows.numel())
+        device, (k_h, k_w) = self.device, self.box_shape
+        rows, cols = rows.to(device), cols.to(device)
+        images = groups.to(device=device, dtype=torch.float32)
+        windows = images.unfold(1, k_h, 1).unfold(2, k_w, 1)
+        for start in range(0, n_positions, STRETCH_CHUNK):
+            stop = min(start + STRETCH_CHUNK, n_positions)
+            boxes = stretch.boxes(windows[:, rows[start:stop], cols[start:stop]])
+            boxes = boxes.reshape(stop - start, k_h * k_w)
+            yield FeatureChunk(
+                0,
+                slice(0, self.n_cells),
+                slice(start, stop),
+                self.contraction.features(boxes.to(self.contraction.box_dtype)),
+            )

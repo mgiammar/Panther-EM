@@ -32,6 +32,7 @@ import numpy as np
 import torch
 from torch_fourier_filter.bandpass import low_pass_filter
 from torch_fourier_filter.whitening import calculate_num_freq_bins
+from torch_grid_utils.fftfreq_grid import fftfreq_grid
 
 from panther_em._hdf5 import check_format, write_format
 from panther_em.filters.curves import (
@@ -51,6 +52,20 @@ SPECTRUM_TOLERANCE = 1e-3
 # Agreement of a decomposition's Fourier filter with template_filter (float32 grids).
 FILTER_RTOL = 1e-4
 FILTER_ATOL = 1e-6
+
+
+# Samples of the band's profile up to the Nyquist frequency, and the band value below
+# which a stretched template is taken to be empty.
+PROFILE_BINS = 4096
+MIN_BAND = 1e-2
+
+
+def _lerp(curve: torch.Tensor, axis: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """``curve`` on its evenly spaced ``axis``, linearly interpolated at ``x``."""
+    curve, last = curve.to(x.device), int(curve.numel()) - 1
+    position = (x / float(axis[-1]) * last).clamp(0, last)
+    left = position.long().clamp_max(last - 1)
+    return torch.lerp(curve[left], curve[left + 1], position - left)
 
 
 def canonical_device(device: torch.device | str | None) -> torch.device:
@@ -285,6 +300,39 @@ class WhiteningFilter:
     ) -> torch.Tensor:
         """``W_avg * band``: the decomposition's Fourier filter on the template box."""
         return self._average_grid(shape, device) * self._band_grid(shape, device)
+
+    def stretch_filter(
+        self,
+        shape: tuple[int, int],
+        percent: float,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """``W(k) / W(k / (1 + percent / 100))`` with ``W = W_avg * band``.
+
+        What a whitened projection resampled by ``percent`` lacks to be the whitened
+        resampled projection (:mod:`~panther_em.search.stretch`); 0 where the
+        projection lies beyond the band.
+        """
+        k = fftfreq_grid(
+            image_shape=shape, rfft=True, fftshift=False, norm=True, device=device
+        ).to(torch.float32)
+        if percent == 0.0:
+            return torch.ones_like(k)
+        source = k / (1.0 + percent / 100.0)
+        axis = torch.linspace(0.0, 0.5, PROFILE_BINS + 1)
+        band = low_pass_filter(
+            self.band_cutoff,
+            self.band_falloff,
+            (2, 2 * PROFILE_BINS),
+            rfft=True,
+            fftshift=False,
+        )[0].to(torch.float32)
+        below = _lerp(band, axis, source)
+        ratio = _lerp(self.average_curve, self.frequencies, k) / _lerp(
+            self.average_curve, self.frequencies, source
+        ).clamp_min(torch.finfo(torch.float32).tiny)
+        ratio = ratio * _lerp(band, axis, k) / below.clamp_min(MIN_BAND)
+        return ratio.where(below > MIN_BAND, torch.zeros_like(ratio))
 
     def image_filter(
         self,

@@ -167,6 +167,27 @@ class SearchImages:
                 )
         return out
 
+    @cached_property
+    def _filtered_groups(self) -> dict[int, torch.Tensor]:
+        """The planes' frame groups made so far (CPU)."""
+        return {}
+
+    def filtered_groups(self, d: int, device: torch.device | str) -> torch.Tensor:
+        """``(G, H, W)`` frame groups of plane ``d``, filtered (:attr:`planes`).
+
+        Kept in host memory like the plane images: ``4 G H W`` bytes per plane.
+        """
+        filt = self.filter_plane(d)
+        if self.planes is None or filt is None:
+            raise ValueError("no plane images")
+        found = self._filtered_groups.get(d)
+        if found is None:
+            image = self.images[0].to(device=device, dtype=torch.float32)
+            made = self.planes.filtered_groups(d, image, filt.to(device))
+            self._filtered_groups[d] = made.cpu()
+            return made
+        return found.to(device)
+
     @classmethod
     def single(
         cls,

@@ -6,8 +6,9 @@ their depth, so the sum of the frames is sharp at one depth and blurred at other
 
 A search already evaluates planes of defocus, and defocus is depth. So each plane can be
 searched on its own sum of the movie, corrected for the motion at that plane's depth.
-Panther-EM does not make these sums: it reads them from files. RIPPLE writes them
-(`depth_sums` in its resum program), and any program that writes the same layout works.
+Panther-EM reads these sums from files. RIPPLE writes them (`depth_sums` in its resum
+program), and any program that writes the same layout works. Or it makes them itself from
+the movie's sum in groups of frames (`group_sums`, [below](#from-frame-groups)).
 
 ## Config
 
@@ -35,6 +36,37 @@ search if an image does not correlate with `path`, that is, if it belongs to ano
 micrograph. The table may hold planes the search does not use.
 
 Entries with and without `plane_images` can be mixed. Without it, nothing changes.
+
+## From frame groups
+
+Instead of `plane_images`, an entry can name its sum split into groups of frames, and the
+movie's motion with depth. The search then shifts the groups for each plane itself, so
+the planes can be changed without making new images.
+
+```yaml
+micrographs:
+  - path: my_movie.mrc
+    defocus_u: 9600.0
+    defocus_v: 9400.0
+    group_sums: my_movie_group_sums.mrc       # a stack; my_movie_group_sums_groups.csv
+    depth_motion: my_movie_depth_motion.json  #   next to it
+```
+
+| File | What is read |
+|---|---|
+| `<name>.mrc` | one image per group; together they add up to `path` |
+| `<name>_groups.csv` | `exposure_start`, `exposure_end` (e⁻/Å²) and `weight`, the group's share of the sum |
+| `<movie>_depth_motion.json` | RIPPLE's splines: a particle at `p` in the sum is at `p + shift + gradient * (defocus - reference_defocus)` in the group |
+
+The displacements are centered under the groups' weights, so no plane moves as a whole.
+Motion within a group is not corrected, so make the groups short (about 1 e⁻/Å²).
+Whatever `path` holds beyond the groups is added to every plane unshifted. Its rms,
+relative to the micrograph's, is written to `search_summary.json` as
+`group_rest_fraction`. It should be small. The run stops if the groups do not add up to
+`path`.
+
+The groups also allow one more correction, off by default: a
+[template whose size follows the exposure](template_scale.md).
 
 ## What still comes from the ordinary sum
 
@@ -74,7 +106,8 @@ the tilt.
 `export` keeps the ordinary sum as `micrograph_path`. The CTF, the whitening and every
 other table refer to that image, and one path per micrograph is what groups its
 particles. The image each particle was found on is in one more column,
-`panther_plane_image`, present only when a search used plane images.
+`panther_plane_image`, present only when a search used `plane_images` (there is no such
+file with `group_sums`).
 
 Leopard-EM's refinement therefore scores the particles on the ordinary sum, without the
 depth correction. Refined scores are lower than the search's for particles far from the

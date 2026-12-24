@@ -404,6 +404,7 @@ class SearchSession:
             timeline=self.timeline,
             show_progress=exe.show_progress,
             local_bytes=exe.tuning.local_bytes,
+            stretch_stage=len(searcher.stages) - 1,
         )
         self._mark("session")
 

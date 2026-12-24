@@ -12,6 +12,8 @@
 
 - [One image per defocus plane](docs/plane_images.md): search each defocus plane on a sum
   corrected for the motion at that depth
+- [A template whose size follows the exposure](docs/template_scale.md): an option, off by
+  default
 
 ## Development
 
