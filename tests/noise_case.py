@@ -46,10 +46,12 @@ def ctf_planes(shape=SHAPE, n=3):
     return torch.stack([torch.cos((60 + 40 * d) * r**2 + 0.1) for d in range(n)])
 
 
-def decompose(filters):
+def decompose(filters, volume=None):
     """``(volume, Template)``: 6 orientations, 32 angular x 12 radial, eig_max 6."""
-    rng = np.random.default_rng(0)
-    volume = gaussian_filter(rng.standard_normal((BOX,) * 3), 2.0).astype(np.float32)
+    if volume is None:
+        rng = np.random.default_rng(0)
+        noise = rng.standard_normal((BOX,) * 3)
+        volume = gaussian_filter(noise, 2.0).astype(np.float32)
     phi = np.linspace(0.0, 300.0, 6, dtype=np.float32)
     theta = np.linspace(10.0, 80.0, 6, dtype=np.float32)
     transform = SpiralPolarTransform.from_image(

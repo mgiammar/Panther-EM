@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from panther_em.approximation.reconstructor import Reconstructor
+    from panther_em.search.stretch import TemplateStretch
 
 DEFAULT_CELL_CHUNK = 32
 """Kernel spectra computed (and held) per chunk."""
@@ -118,3 +119,46 @@ class FFTFeaturization(BaseImageFeaturization):
                     valid = correlation[:out_h, :out_w].reshape(-1)
                     values[i] = valid if whole else valid[local]
                 yield FeatureChunk(d, cells, slice(0, n_positions), values)
+
+    def stretched_chunks(
+        self,
+        groups: torch.Tensor,
+        stretch: TemplateStretch,
+        rows: torch.Tensor,
+        cols: torch.Tensor,
+    ) -> Iterator[FeatureChunk]:
+        """See :meth:`~.base.BaseImageFeaturization.stretched_chunks`.
+
+        Every group is correlated with its own kernels, and the products are added
+        before the inverse transform.
+        """
+        self.validate(groups, rows, cols)
+        n_positions = int(rows.numel())
+        if n_positions == 0:
+            return
+        device, (k_h, k_w) = self.device, self.box_shape
+        (r0, c0), (out_h, out_w), fft_shape = self.region(rows, cols)
+        region = (slice(r0, r0 + out_h + k_h - 1), slice(c0, c0 + out_w + k_w - 1))
+        image_ffts = [
+            torch.fft.fft2(
+                group[region].to(device=device, dtype=torch.float32), s=fft_shape
+            )
+            for group in groups
+        ]
+        local = ((rows - r0) * out_w + (cols - c0)).to(device)
+        for start in range(0, self.n_cells, self.cell_chunk):
+            cells = slice(start, min(start + self.cell_chunk, self.n_cells))
+            values = torch.empty(
+                (cells.stop - start, n_positions), dtype=torch.complex64, device=device
+            )
+            for i in range(cells.stop - start):
+                kernel = self.kernels[start + i : start + i + 1]
+                product = torch.zeros(fft_shape, dtype=torch.complex64, device=device)
+                for g, image_fft in enumerate(image_ffts):
+                    spectrum = torch.fft.fft2(
+                        stretch.kernels(kernel, g)[0], s=fft_shape
+                    )
+                    product.addcmul_(image_fft, spectrum.conj())
+                correlation = torch.fft.ifft2(product)[:out_h, :out_w]
+                values[i] = correlation.reshape(-1)[local]
+            yield FeatureChunk(0, cells, slice(0, n_positions), values)

@@ -9,22 +9,33 @@ loaded from the cache) and searched, and the
 micrograph whose result exists is skipped, so an interrupted run resumes where it
 stopped. ``search_summary.json`` collects each
 micrograph's label counts.
+
+A micrograph entry with ``plane_images`` is searched on a separate image for each
+defocus plane (:mod:`~panther_em.search.planes`), matched to the planes by absolute
+defocus (:mod:`~.ripple`). With ``group_sums`` the search makes those images itself,
+from the movie's sum in groups of frames and its ``depth_motion``
+(:mod:`~.group_sums`), and can also let the template's size follow the exposure
+(``template_scale``, off by default; :mod:`~panther_em.search.stretch`).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
+import numpy as np
 import torch
 from pydantic import Field, model_validator
 
 from panther_em._precision import Precision
 from panther_em.approximation import PerSpatialFrequencyErrorTable
 from panther_em.filters import WhiteningFilter, ctf_planes
-from panther_em.managers import leopard
+from panther_em.filters.curves import curve_to_grid
+from panther_em.managers import leopard, ripple
 from panther_em.managers._common import (
     Model,
     ProgramConfig,
@@ -32,12 +43,14 @@ from panther_em.managers._common import (
     read_micrograph,
     save_output,
 )
+from panther_em.managers.group_sums import GroupSums
 from panther_em.search import (
     Calibration,
     Decision,
     ExecutionConfig,
     Micrograph,
     PixelLabel,
+    PlaneImages,
     Searcher,
     SearchResult,
     Stage,
@@ -47,6 +60,19 @@ from panther_em.search import (
     zscore_threshold,
 )
 from panther_em.search.correlation.contraction import BatchShape
+from panther_em.search.planes import centered_disk
+from panther_em.search.stretch import TemplateStretch, scale_groups
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+SAME_SPECIMEN_SIGMA = 5.0
+"""A plane image must correlate with the micrograph by this many standard deviations of
+the correlation of two unrelated images."""
+
+MAX_REST = 0.9
+"""Largest rms of what the frame groups leave of the micrograph, relative to it (1.4 for
+the groups of another micrograph)."""
 
 
 class Optics(Model):
@@ -60,18 +86,49 @@ class Optics(Model):
 
 
 class MicrographEntry(Model):
-    """One micrograph: its MRC file and fitted CTF (defocus in Angstroms)."""
+    """One micrograph: its MRC file and fitted CTF (defocus in Angstroms).
+
+    ``plane_images`` is a table (RIPPLE's ``<name>_planes.csv``) of one more sum of the
+    same movie per defocus plane, each corrected for the motion at that plane's depth.
+    The planes are then searched on those images; ``path`` stays the ordinary sum, which
+    sets the whitening, normalization, noise level and thresholds.
+
+    ``group_sums`` (RIPPLE's MRC stack, its ``<name>_groups.csv`` next to it) can be
+    given instead: ``path`` split into groups of frames. The search then makes the
+    planes' images itself, with the groups shifted by ``depth_motion`` (RIPPLE's
+    ``<movie>_depth_motion.json``; none: unshifted).
+    """
 
     path: Path
     name: str | None = None  # default: the file stem (the whitening filter's name)
     defocus_u: float
     defocus_v: float
     astigmatism_angle: float = 0.0  # degrees
+    plane_images: Path | None = None
+    group_sums: Path | None = None
+    depth_motion: Path | None = None
 
     @property
     def key(self) -> str:
         """The micrograph's name."""
         return self.name or self.path.stem
+
+    @property
+    def has_planes(self) -> bool:
+        """Whether the defocus planes have their own images."""
+        return self.plane_images is not None or self.group_sums is not None
+
+
+class GroupInput(NamedTuple):
+    """The frame groups of a micrograph, ready to be summed.
+
+    ``shift`` is the ``(D, g, 2)`` displacement in pixels, ``percent`` the template's
+    scale in each group (``None``: one size).
+    """
+
+    groups: ripple.FrameGroups
+    shift: np.ndarray
+    percent: np.ndarray | None
 
 
 class CalibrationSpec(Model):
@@ -129,6 +186,15 @@ class SearchConfig(ProgramConfig):
         results report them as ``relative_defocus``. Default ``[0.0]``.
     invert_contrast : bool
         Negate each micrograph (when its contrast is opposite to the template's).
+    particle_radius : float, optional
+        The particle's radius in Angstroms. Needed with ``plane_images`` or
+        ``group_sums`` only: the planes' noise is matched to the micrograph's over a
+        disk of this radius.
+    template_scale : Path, optional
+        The particles' size against the exposure, one line for the data set (RIPPLE's
+        ``template_scale.json``). The last stage then searches each group of frames
+        with a template of its size. Needs ``group_sums`` for every micrograph. Off by
+        default.
     stages : list of StageSpec
         The stages in execution order.
     weights_cells : Rectangle, optional
@@ -143,7 +209,8 @@ class SearchConfig(ProgramConfig):
     output_dir : Path
         Where results (and cached micrographs) go.
     cache_micrographs : bool
-        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it.
+        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it (not
+        those with ``plane_images`` or ``group_sums``).
     overwrite : bool
         Search (and prepare) again micrographs that already have results.
     keep_stage_results : bool
@@ -161,6 +228,8 @@ class SearchConfig(ProgramConfig):
     optics: Optics
     defocus_offsets: list[float] = Field(default=[0.0], min_length=1)
     invert_contrast: bool = False
+    particle_radius: float | None = Field(default=None, gt=0)
+    template_scale: Path | None = None
     stages: list[StageSpec] = Field(min_length=1)
     weights_cells: Rectangle | None = None
     execution: dict[str, Any] = Field(default_factory=dict)
@@ -183,6 +252,21 @@ class SearchConfig(ProgramConfig):
                 raise ValueError(f"stage {i}: a threshold test needs a table")
         if self.noise_table is not None and self.noise_table not in self.tables:
             raise ValueError(f"unknown noise_table {self.noise_table!r}")
+        for m in self.micrographs:
+            if m.plane_images is not None and m.group_sums is not None:
+                raise ValueError(f"{m.key}: give plane_images or group_sums, not both")
+            if m.depth_motion is not None and m.group_sums is None:
+                raise ValueError(f"{m.key}: depth_motion needs group_sums")
+            if self.template_scale is not None and m.group_sums is None:
+                raise ValueError(f"{m.key}: template_scale needs group_sums")
+            if m.has_planes and self.particle_radius is None:
+                raise ValueError(
+                    "plane_images and group_sums need particle_radius (Angstroms)"
+                )
+            if m.group_sums is not None and not (m.depth_motion or self.template_scale):
+                raise ValueError(
+                    f"{m.key}: group_sums need depth_motion, template_scale or both"
+                )
         return self
 
     @property
@@ -192,6 +276,36 @@ class SearchConfig(ProgramConfig):
             return self.noise_table
         first = self.stages[0].table
         return first if first is not None else next(iter(self.tables))
+
+    def plane_files(self, entry: MicrographEntry) -> list[Path] | None:
+        """The image of each defocus plane of ``entry``, checked (``None``: not given).
+
+        Raises when a plane has no image or an image has another shape than the
+        micrograph.
+        """
+        if entry.plane_images is None:
+            return None
+        mean = (entry.defocus_u + entry.defocus_v) / 2
+        return ripple.plane_files(
+            entry.plane_images,
+            [mean + offset for offset in self.defocus_offsets],
+            ripple.image_shape(entry.path),
+        )
+
+    def group_input(self, entry: MicrographEntry) -> GroupInput | None:
+        """The frame groups of ``entry``, checked (``None``: not given)."""
+        if entry.group_sums is None:
+            return None
+        groups = ripple.frame_groups(entry.group_sums, ripple.image_shape(entry.path))
+        shift = np.zeros((len(self.defocus_offsets), len(groups.weight), 2))
+        if entry.depth_motion is not None:
+            mean = (entry.defocus_u + entry.defocus_v) / 2
+            defocus = [mean + offset for offset in self.defocus_offsets]
+            shift = ripple.displacement(entry.depth_motion, defocus, groups)
+        percent = None
+        if self.template_scale is not None:
+            percent = ripple.template_scale(self.template_scale, groups)
+        return GroupInput(groups, shift / self.optics.pixel_size, percent)
 
     def result_path(self, name: str) -> Path:
         """Where the result of micrograph ``name`` is written."""
@@ -289,15 +403,137 @@ class _Run:
             )
         return self.searchers[shape]
 
+    def read(self, path: Path) -> torch.Tensor:
+        """A raw image as every image of the run is read."""
+        raw = read_micrograph(path, self.device)
+        return -raw if self.config.invert_contrast else raw
+
+    def with_planes(self, micrograph: Micrograph, files: list[Path]) -> Micrograph:
+        """``micrograph`` searched on ``files``, one image per defocus plane.
+
+        Each image goes through the micrograph's own preparation, when a pass first
+        needs it. Kept out of :meth:`micrograph`, whose result other callers may search
+        with another image in place of the micrograph's.
+        """
+        return self._with_planes(
+            micrograph,
+            len(files),
+            lambda d: self.read(files[d]),
+            lambda d: f"'{files[d]}'",
+        )
+
+    def group_sums(self, entry: MicrographEntry, source: GroupInput) -> GroupSums:
+        """The frame groups of ``entry``; raises unless they add up to its sum."""
+        sums = GroupSums(
+            source.groups,
+            self.read(entry.path),
+            source.shift,
+            invert=self.config.invert_contrast,
+        )
+        if sums.rest_fraction > MAX_REST:
+            raise ValueError(
+                f"the groups in '{source.groups.path}' do not add up to "
+                f"'{entry.path}': the rms of what is left is "
+                f"{sums.rest_fraction:.2f} of the micrograph's"
+            )
+        return sums
+
+    def with_groups(
+        self, micrograph: Micrograph, sums: GroupSums, source: GroupInput
+    ) -> Micrograph:
+        """``micrograph`` searched on sums of its shifted frame groups.
+
+        With a template scale, the planes also carry the groups of each template size.
+        """
+        config = self.config
+        every = [list(range(len(source.groups.weight)))]
+        micrograph = self._with_planes(
+            micrograph,
+            len(config.defocus_offsets),
+            lambda d: sums.sums(d, every)[0],
+            lambda d: f"plane {d} of '{source.groups.path}'",
+        )
+        planes, prepare = micrograph.planes, micrograph.preparation
+        assert planes is not None and prepare is not None
+        if source.percent is None:
+            return micrograph
+        parts, percent = scale_groups(
+            source.percent.tolist(), source.groups.weight.tolist()
+        )
+        if percent == [0.0]:
+            return micrograph
+        assert config.particle_radius is not None
+        shape = sums.shape
+        stretch = TemplateStretch.create(
+            percent,
+            self.template.template_shape,
+            config.particle_radius / config.optics.pixel_size,
+            self.device,
+        )
+        planes = replace(
+            planes,
+            stretch=stretch,
+            load_groups=lambda d: torch.stack(
+                [prepare(x) for x in sums.sums(d, parts)]
+            ),
+            group_filter=lambda g: self.whitening.stretch_filter(
+                shape, percent[g], self.device
+            ),
+        )
+        return replace(micrograph, planes=planes)
+
+    def _with_planes(
+        self,
+        micrograph: Micrograph,
+        n_planes: int,
+        raw: Callable[[int], torch.Tensor],
+        source: Callable[[int], str],
+    ) -> Micrograph:
+        """``micrograph`` searched on ``raw(d)``, each plane's image as read.
+
+        ``source(d)`` names the image in an error message.
+        """
+        prepare = micrograph.preparation
+        if prepare is None:
+            raise ValueError("plane images need a micrograph prepared from its file")
+        table, radius = self.tables[self.config.noise_tag], self.config.particle_radius
+        assert radius is not None  # checked by the config
+        shape = (int(micrograph.image.shape[-2]), int(micrograph.image.shape[-1]))
+        chance = SAME_SPECIMEN_SIGMA / math.sqrt(math.prod(shape))
+
+        def load(d: int) -> torch.Tensor:
+            image = prepare(raw(d))
+            pair = torch.stack([image.flatten(), micrograph.image.flatten()])
+            correlation = float(torch.corrcoef(pair)[0, 1])
+            if not correlation > chance:
+                raise ValueError(
+                    f"{source(d)} does not look like a sum of micrograph "
+                    f"'{micrograph.name}': their correlation is {correlation:.1e}"
+                )
+            return image
+
+        planes = PlaneImages(
+            load,
+            n_planes,
+            curve_to_grid(
+                table.template_spectrum.float(),
+                table.frequencies,
+                shape,
+                device=self.device,
+            ),
+            centered_disk(radius / self.config.optics.pixel_size),
+        )
+        return replace(micrograph, planes=planes)
+
     def micrograph(self, entry: MicrographEntry) -> Micrograph:
         """The prepared micrograph of ``entry`` (from the cache when allowed)."""
         config, name = self.config, entry.key
         cached = config.micrograph_path(name)
-        if config.cache_micrographs and cached.exists() and not config.overwrite:
+        # the cache does not hold the preparation the plane images go through
+        cache = config.cache_micrographs and not entry.has_planes
+        if cache and cached.exists() and not config.overwrite:
             return Micrograph.load(cached, self.device)
-        raw = read_micrograph(entry.path, self.device)
-        if config.invert_contrast:
-            raw = -raw
+        raw = self.read(entry.path)
         optics = config.optics
         mean = (entry.defocus_u + entry.defocus_v) / 2
         ctf = ctf_planes(
@@ -320,7 +556,7 @@ class _Run:
             self.tables[config.noise_tag],
             pixel_size=optics.pixel_size,
         )
-        if config.cache_micrographs:
+        if cache:
             save_output(micrograph.save, cached, config, micrograph=name)
         return micrograph
 
@@ -368,6 +604,11 @@ def _summary(result: SearchResult, timing: dict[str, float]) -> dict:
 
 def run(config: SearchConfig) -> dict[str, Path]:
     """Search every micrograph without a result; returns each micrograph's result."""
+    inputs = {  # checked before any work: files that do not fit stop the run here
+        entry.key: (config.plane_files(entry), config.group_input(entry))
+        for entry in config.micrographs
+        if config.overwrite or not config.result_path(entry.key).exists()
+    }
     out = Path(config.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     summary_path = out / "search_summary.json"
@@ -384,6 +625,13 @@ def run(config: SearchConfig) -> dict[str, Path]:
             timing: dict[str, float] = {}
             t0 = time.perf_counter()
             micrograph = state.micrograph(entry)
+            (files, groups), attrs = inputs[name], {"micrograph": name}
+            if files is not None:
+                micrograph = state.with_planes(micrograph, files)
+                attrs["plane_images"] = json.dumps([str(f) for f in files])
+            elif groups is not None:
+                sums = state.group_sums(entry, groups)
+                micrograph = state.with_groups(micrograph, sums, groups)
             shape = (int(micrograph.image.shape[-2]), int(micrograph.image.shape[-1]))
             t1 = time.perf_counter()
             result = state.searcher(shape).run(micrograph)
@@ -402,8 +650,18 @@ def run(config: SearchConfig) -> dict[str, Path]:
                 timing["save_result_s"] = t1 - t0
                 timing["leopard_maps_s"] = time.perf_counter() - t1
 
-            done[name] = save_output(save, path, config, micrograph=name)
+            done[name] = save_output(save, path, config, **attrs)
             summary[name] = _summary(result, timing)
+            if micrograph.planes is not None:
+                summary[name]["plane_noise_scale"] = [
+                    micrograph.planes.noise_scale.get(d)
+                    for d in range(micrograph.n_defocus)
+                ]
+                if groups is not None:
+                    summary[name]["group_rest_fraction"] = sums.rest_fraction
+                stretch = micrograph.planes.stretch
+                if stretch is not None:
+                    summary[name]["template_scale_percent"] = list(stretch.percent)
             summary_path.write_text(json.dumps(summary, indent=1))
             del micrograph, result
     finally:

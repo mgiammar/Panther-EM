@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import functools
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -326,8 +327,9 @@ class SearchSession:
     searcher : Searcher
         The template, stages and shared resources.
     images : Micrograph or SearchImages
-        One micrograph with its noise model (searched as its whitened image under its
-        CTF planes), or a plain stack for stages without a threshold test.
+        One micrograph with its noise model (searched as its whitened image, or its
+        plane images, under its CTF planes), or a plain stack for stages without a
+        threshold test.
 
     Attributes
     ----------
@@ -372,6 +374,8 @@ class SearchSession:
                     f"stage {i}: the micrograph's curves are on another frequency "
                     "axis than the threshold test's table"
                 )
+        if noise is not None and noise.planes is not None:
+            images = replace(images, planes=noise.planes)
         self.searcher = searcher
         self.images = images
         self.noise = noise
@@ -400,6 +404,7 @@ class SearchSession:
             timeline=self.timeline,
             show_progress=exe.show_progress,
             local_bytes=exe.tuning.local_bytes,
+            stretch_stage=len(searcher.stages) - 1,
         )
         self._mark("session")
 

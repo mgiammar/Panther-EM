@@ -8,6 +8,13 @@
 
 **P**ipelined **A**cceleratio**N** of **T**emplate matc**H**ing via **E**igendecomposition of **R**otational projections in cryo-**EM**
 
+## Documentation
+
+- [One image per defocus plane](docs/plane_images.md): search each defocus plane on a sum
+  corrected for the motion at that depth
+- [A template whose size follows the exposure](docs/template_scale.md): an option, off by
+  default
+
 ## Development
 
 The easiest way to get started is to use the [github cli](https://cli.github.com)
