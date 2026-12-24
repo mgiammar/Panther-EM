@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import torch
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from panther_em.search.planes import PlaneImages
 
 
 @dataclass(frozen=True, eq=False)
@@ -46,12 +49,17 @@ class SearchImages:
     center_only : bool, optional
         Force the 1x1 (center pixel only) evaluation mode. ``None`` (default) selects
         it automatically when the image box equals the template box.
+    planes : PlaneImages, optional
+        A separate image for each defocus plane of the one image, searched under that
+        plane's filter instead of it (see :mod:`~.planes`). Prepared when a pass first
+        needs them, then kept in host memory: ``4 H W`` bytes per plane.
     """
 
     images: torch.Tensor
     filters: torch.Tensor | None = None
     mask: torch.Tensor | None = None
     center_only: bool | None = None
+    planes: PlaneImages | None = None
 
     def __post_init__(self) -> None:
         """Validate (never coerce): a real ``(B, H, W)`` stack and matching filters."""
@@ -89,6 +97,15 @@ class SearchImages:
             if f.shape[-3] < 1:
                 raise ValueError("filters must have at least one defocus plane")
 
+        if self.planes is not None:
+            if b != 1 or self.filters is None:
+                raise ValueError("plane images need one image and its CTF planes")
+            if self.planes.n_planes != self.n_defocus:
+                raise ValueError(
+                    f"there are {self.planes.n_planes} plane images for "
+                    f"{self.n_defocus} defocus plane(s)"
+                )
+
     @property
     def n_images(self) -> int:
         """Number of images ``B``."""
@@ -119,17 +136,30 @@ class SearchImages:
             return self.filters[b, d]
         return self.filters[d]
 
+    @cached_property
+    def _filtered(self) -> dict[int, torch.Tensor]:
+        """The plane images made so far, filtered and noise-matched (CPU)."""
+        return {}
+
     def filtered_planes(
         self, b: int, planes: Sequence[int], device: torch.device | str
     ) -> torch.Tensor:
-        """``(len(planes), H, W)`` float32 image ``b`` under each plane's filter."""
+        """``(len(planes), H, W)`` float32 image ``b`` under each plane's filter.
+
+        With :attr:`planes`, each plane's own image, at the noise level of image ``b``.
+        """
         image = self.images[b].to(device=device, dtype=torch.float32)
         out = torch.empty(
             (len(planes), *image.shape), dtype=torch.float32, device=device
         )
         for i, d in enumerate(planes):
             filt = self.filter_plane(int(d), b)
-            if filt is None:
+            if self.planes is not None and filt is not None:
+                if int(d) not in self._filtered:
+                    own = self.planes.filtered(int(d), image, filt.to(device))
+                    self._filtered[int(d)] = own.cpu()
+                out[i] = self._filtered[int(d)]
+            elif filt is None:
                 out[i] = image
             else:
                 out[i] = torch.fft.irfft2(

@@ -186,6 +186,22 @@ class PerSpatialFrequencyErrorTable:
             "pad": self.pad,
         }
 
+    @cached_property
+    def template_spectrum(self) -> torch.Tensor:
+        """``(F,)`` float64 rms spectrum of the exact templates ``m = m~ + delta``.
+
+        Per ring, over every template row: how a template weights an image.
+        """
+        power = (
+            self.reconstruction_autocorr.double()
+            + self.residual_autocorr
+            + 2.0 * self.reconstruction_residual_corr
+        ).mean(0)
+        k_h, k_w = self.template_shape
+        padded = (self.pad * k_h, self.pad * k_w)
+        bins = RadialBins.create(padded, self.frequencies, dtype=torch.float64)
+        return torch.sqrt(power.clamp_min(0.0) / bins.counts)
+
     # ------ decomposition guard -----------------------------------------------
 
     def check(self, reconstructor: Reconstructor) -> None:

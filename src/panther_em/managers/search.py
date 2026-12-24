@@ -9,12 +9,18 @@ loaded from the cache) and searched, and the
 micrograph whose result exists is skipped, so an interrupted run resumes where it
 stopped. ``search_summary.json`` collects each
 micrograph's label counts.
+
+A micrograph entry with ``plane_images`` is searched on a separate image for each
+defocus plane (:mod:`~panther_em.search.planes`), matched to the planes by absolute
+defocus (:mod:`~.ripple`).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -24,7 +30,8 @@ from pydantic import Field, model_validator
 from panther_em._precision import Precision
 from panther_em.approximation import PerSpatialFrequencyErrorTable
 from panther_em.filters import WhiteningFilter, ctf_planes
-from panther_em.managers import leopard
+from panther_em.filters.curves import curve_to_grid
+from panther_em.managers import leopard, ripple
 from panther_em.managers._common import (
     Model,
     ProgramConfig,
@@ -38,6 +45,7 @@ from panther_em.search import (
     ExecutionConfig,
     Micrograph,
     PixelLabel,
+    PlaneImages,
     Searcher,
     SearchResult,
     Stage,
@@ -47,6 +55,11 @@ from panther_em.search import (
     zscore_threshold,
 )
 from panther_em.search.correlation.contraction import BatchShape
+from panther_em.search.planes import centered_disk
+
+SAME_SPECIMEN_SIGMA = 5.0
+"""A plane image must correlate with the micrograph by this many standard deviations of
+the correlation of two unrelated images."""
 
 
 class Optics(Model):
@@ -60,13 +73,20 @@ class Optics(Model):
 
 
 class MicrographEntry(Model):
-    """One micrograph: its MRC file and fitted CTF (defocus in Angstroms)."""
+    """One micrograph: its MRC file and fitted CTF (defocus in Angstroms).
+
+    ``plane_images`` is a table (RIPPLE's ``<name>_planes.csv``) of one more sum of the
+    same movie per defocus plane, each corrected for the motion at that plane's depth.
+    The planes are then searched on those images; ``path`` stays the ordinary sum, which
+    sets the whitening, normalization, noise level and thresholds.
+    """
 
     path: Path
     name: str | None = None  # default: the file stem (the whitening filter's name)
     defocus_u: float
     defocus_v: float
     astigmatism_angle: float = 0.0  # degrees
+    plane_images: Path | None = None
 
     @property
     def key(self) -> str:
@@ -129,6 +149,9 @@ class SearchConfig(ProgramConfig):
         results report them as ``relative_defocus``. Default ``[0.0]``.
     invert_contrast : bool
         Negate each micrograph (when its contrast is opposite to the template's).
+    particle_radius : float, optional
+        The particle's radius in Angstroms. Needed with ``plane_images`` only: the
+        planes' noise is matched to the micrograph's over a disk of this radius.
     stages : list of StageSpec
         The stages in execution order.
     weights_cells : Rectangle, optional
@@ -143,7 +166,8 @@ class SearchConfig(ProgramConfig):
     output_dir : Path
         Where results (and cached micrographs) go.
     cache_micrographs : bool
-        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it.
+        Save each prepared micrograph (``<name>_micrograph.h5``) and reuse it (not
+        those with ``plane_images``).
     overwrite : bool
         Search (and prepare) again micrographs that already have results.
     keep_stage_results : bool
@@ -161,6 +185,7 @@ class SearchConfig(ProgramConfig):
     optics: Optics
     defocus_offsets: list[float] = Field(default=[0.0], min_length=1)
     invert_contrast: bool = False
+    particle_radius: float | None = Field(default=None, gt=0)
     stages: list[StageSpec] = Field(min_length=1)
     weights_cells: Rectangle | None = None
     execution: dict[str, Any] = Field(default_factory=dict)
@@ -183,6 +208,10 @@ class SearchConfig(ProgramConfig):
                 raise ValueError(f"stage {i}: a threshold test needs a table")
         if self.noise_table is not None and self.noise_table not in self.tables:
             raise ValueError(f"unknown noise_table {self.noise_table!r}")
+        if self.particle_radius is None and any(
+            m.plane_images is not None for m in self.micrographs
+        ):
+            raise ValueError("plane_images need particle_radius (Angstroms)")
         return self
 
     @property
@@ -192,6 +221,21 @@ class SearchConfig(ProgramConfig):
             return self.noise_table
         first = self.stages[0].table
         return first if first is not None else next(iter(self.tables))
+
+    def plane_files(self, entry: MicrographEntry) -> list[Path] | None:
+        """The image of each defocus plane of ``entry``, checked (``None``: not given).
+
+        Raises when a plane has no image or an image has another shape than the
+        micrograph.
+        """
+        if entry.plane_images is None:
+            return None
+        mean = (entry.defocus_u + entry.defocus_v) / 2
+        return ripple.plane_files(
+            entry.plane_images,
+            [mean + offset for offset in self.defocus_offsets],
+            ripple.image_shape(entry.path),
+        )
 
     def result_path(self, name: str) -> Path:
         """Where the result of micrograph ``name`` is written."""
@@ -289,15 +333,59 @@ class _Run:
             )
         return self.searchers[shape]
 
+    def read(self, path: Path) -> torch.Tensor:
+        """A raw image as every image of the run is read."""
+        raw = read_micrograph(path, self.device)
+        return -raw if self.config.invert_contrast else raw
+
+    def with_planes(self, micrograph: Micrograph, files: list[Path]) -> Micrograph:
+        """``micrograph`` searched on ``files``, one image per defocus plane.
+
+        Each image goes through the micrograph's own preparation, when a pass first
+        needs it. Kept out of :meth:`micrograph`, whose result other callers may search
+        with another image in place of the micrograph's.
+        """
+        prepare = micrograph.preparation
+        if prepare is None:
+            raise ValueError("plane images need a micrograph prepared from its file")
+        table, radius = self.tables[self.config.noise_tag], self.config.particle_radius
+        assert radius is not None  # checked by the config
+        shape = (int(micrograph.image.shape[-2]), int(micrograph.image.shape[-1]))
+        chance = SAME_SPECIMEN_SIGMA / math.sqrt(math.prod(shape))
+
+        def load(d: int) -> torch.Tensor:
+            image = prepare(self.read(files[d]))
+            pair = torch.stack([image.flatten(), micrograph.image.flatten()])
+            correlation = float(torch.corrcoef(pair)[0, 1])
+            if not correlation > chance:
+                raise ValueError(
+                    f"'{files[d]}' does not look like a sum of micrograph "
+                    f"'{micrograph.name}': their correlation is {correlation:.1e}"
+                )
+            return image
+
+        planes = PlaneImages(
+            load,
+            len(files),
+            curve_to_grid(
+                table.template_spectrum.float(),
+                table.frequencies,
+                shape,
+                device=self.device,
+            ),
+            centered_disk(radius / self.config.optics.pixel_size),
+        )
+        return replace(micrograph, planes=planes)
+
     def micrograph(self, entry: MicrographEntry) -> Micrograph:
         """The prepared micrograph of ``entry`` (from the cache when allowed)."""
         config, name = self.config, entry.key
         cached = config.micrograph_path(name)
-        if config.cache_micrographs and cached.exists() and not config.overwrite:
+        # the cache does not hold the preparation the plane images go through
+        cache = config.cache_micrographs and entry.plane_images is None
+        if cache and cached.exists() and not config.overwrite:
             return Micrograph.load(cached, self.device)
-        raw = read_micrograph(entry.path, self.device)
-        if config.invert_contrast:
-            raw = -raw
+        raw = self.read(entry.path)
         optics = config.optics
         mean = (entry.defocus_u + entry.defocus_v) / 2
         ctf = ctf_planes(
@@ -320,7 +408,7 @@ class _Run:
             self.tables[config.noise_tag],
             pixel_size=optics.pixel_size,
         )
-        if config.cache_micrographs:
+        if cache:
             save_output(micrograph.save, cached, config, micrograph=name)
         return micrograph
 
@@ -368,6 +456,11 @@ def _summary(result: SearchResult, timing: dict[str, float]) -> dict:
 
 def run(config: SearchConfig) -> dict[str, Path]:
     """Search every micrograph without a result; returns each micrograph's result."""
+    plane_files = {  # checked before any work: a bad table stops the run here
+        entry.key: config.plane_files(entry)
+        for entry in config.micrographs
+        if config.overwrite or not config.result_path(entry.key).exists()
+    }
     out = Path(config.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     summary_path = out / "search_summary.json"
@@ -384,6 +477,10 @@ def run(config: SearchConfig) -> dict[str, Path]:
             timing: dict[str, float] = {}
             t0 = time.perf_counter()
             micrograph = state.micrograph(entry)
+            files, attrs = plane_files[name], {"micrograph": name}
+            if files is not None:
+                micrograph = state.with_planes(micrograph, files)
+                attrs["plane_images"] = json.dumps([str(f) for f in files])
             shape = (int(micrograph.image.shape[-2]), int(micrograph.image.shape[-1]))
             t1 = time.perf_counter()
             result = state.searcher(shape).run(micrograph)
@@ -402,8 +499,13 @@ def run(config: SearchConfig) -> dict[str, Path]:
                 timing["save_result_s"] = t1 - t0
                 timing["leopard_maps_s"] = time.perf_counter() - t1
 
-            done[name] = save_output(save, path, config, micrograph=name)
+            done[name] = save_output(save, path, config, **attrs)
             summary[name] = _summary(result, timing)
+            if micrograph.planes is not None:
+                summary[name]["plane_noise_scale"] = [
+                    micrograph.planes.noise_scale.get(d)
+                    for d in range(micrograph.n_defocus)
+                ]
             summary_path.write_text(json.dumps(summary, indent=1))
             del micrograph, result
     finally:
